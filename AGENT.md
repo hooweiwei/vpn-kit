@@ -4,11 +4,12 @@
 
 ## 环境要求
 
-- macOS（Intel `x86_64` 或 Apple Silicon `arm64`）
-- 有 `curl`、`python3`（Xcode Command Line Tools 自带）、`networksetup`
-- 用户能输入管理员密码（`install.sh` 会调用 `sudo`）
+- macOS（Intel `x86_64` 或 Apple Silicon `arm64`）：有 `curl`、`python3`（Xcode Command Line Tools 自带）、`networksetup`；用户能输入管理员密码（`install.sh` 会调用 `sudo`）
+- Windows 10/11：PowerShell 5.1+，安装脚本会自动弹 UAC 提权
 
 ## 安装步骤
+
+### macOS
 
 ```bash
 cd <vpn-kit 目录>
@@ -22,6 +23,18 @@ bash install.sh
 ```bash
 bash install.sh --kernel /path/to/mihomo
 ```
+
+### Windows
+
+```powershell
+cd <vpn-kit 目录>
+powershell -ExecutionPolicy Bypass -File windows\install.ps1
+# 无法访问 GitHub 时：
+powershell -ExecutionPolicy Bypass -File windows\install.ps1 -KernelFile D:\mihomo.exe
+```
+
+安装后重开终端窗口，命令与 macOS 完全一致（`vpn on|off|status|node|ping|...`）。
+Windows 实现要点：系统代理走注册表 + WinINet 刷新 + `netsh winhttp`；提权通过计划任务 `vpn-root`（最高权限）实现免 UAC；自启是计划任务 `vpn-autostart`（登录触发）；TUN 需要 `wintun.dll`（安装脚本会尝试下载）。
 
 ## 安装后检查清单
 

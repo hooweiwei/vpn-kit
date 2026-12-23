@@ -6,6 +6,17 @@
 > 图形客户端要常驻一个 Electron/Swift 外壳、菜单栏图标、配置界面——几百 MB 内存、一堆权限与更新。  
 > 内核本身只有 ~30–60 MB RSS；把外壳去掉，换成几条终端命令，就是一个最轻量的 VPN。
 
+## 平台支持
+
+| 平台 | 状态 | 内核下载 |
+|---|---|---|
+| macOS Intel（x86_64） | ✅ | 自动选 `mihomo-darwin-amd64` |
+| macOS Apple Silicon（arm64） | ✅ | 自动选 `mihomo-darwin-arm64` |
+| Windows 10/11（amd64 / arm64） | ✅（PowerShell 版，见 [`windows/`](windows/)） | 自动选 `mihomo-windows-amd64/arm64` |
+
+macOS 上脚本本身与架构无关（bash + python3），`install.sh` 按 `uname -m` 自动下载对应架构的内核；
+Windows 上提供同款命令的 PowerShell 实现，配置文件 `config.yaml` 与 macOS 通用。
+
 ## 特性
 
 - **零 GUI**：没有 App、没有菜单栏、没有 Electron，只有内核 + shell 脚本
@@ -33,6 +44,12 @@ vpn-kit/
 │   └── com.vpn.mihomo.plist       # 开机自启模板
 ├── examples/
 │   └── config.yaml                # 最小示例配置
+├── windows/                       # Windows 版（PowerShell）
+│   ├── install.ps1                # 安装脚本（自动提权 + 下载内核 + 计划任务）
+│   ├── vpn.ps1                    # 主命令（同款命令）
+│   ├── vpn-root.ps1               # 提权助手（计划任务 vpn-root 调用）
+│   ├── vpn.cmd                    # 包装，让 vpn 可直接在 cmd/PowerShell 里用
+│   └── README.md
 ├── AGENT.md                       # 给 AI 编程助手的安装说明
 └── README.md
 ```
@@ -57,6 +74,18 @@ bash install.sh
 6. 装 LaunchDaemon `/Library/LaunchDaemons/com.vpn.mihomo.plist` 并启动
 
 过程中需要输入一次管理员密码。
+
+## Windows 安装
+
+在 PowerShell 里（脚本会自动弹 UAC 提权）：
+
+```powershell
+cd vpn-kit
+powershell -ExecutionPolicy Bypass -File windows\install.ps1
+```
+
+之后同样用 `vpn on` / `vpn off` / `vpn node 28` 等命令，配置放 `%USERPROFILE%\.config\vpn\config.yaml`。
+详见 [`windows/README.md`](windows/README.md)。
 
 ## 配置
 
