@@ -1,0 +1,40 @@
+# 最小可用示例配置（复制到 ~/.config/vpn/config.yaml 后改成你自己的节点）
+#
+# 节点怎么来：
+#   1. 机场/自建节点：把订阅里的 proxies / proxy-groups / rules 整段贴进来；
+#      或直接把机场给的整份 Clash/mihomo YAML 放到 ~/.config/vpn/，用 `vpn use 文件名` 切换。
+#   2. 只要能用就行：下面 proxies 留空、rules 全 DIRECT 也能启动内核（只是不走代理）。
+
+mixed-port: 7890
+socks-port: 7891
+allow-lan: false
+mode: rule
+log-level: info
+external-controller: 127.0.0.1:9090
+
+# 记住手动选择的节点（vpn node 选择后，重启/重载不丢）
+profile:
+  store-selected: true
+
+# TUN 模式（内核需以 root 运行才生效；由 vpn-root 启动）
+tun:
+  enable: true
+  stack: system
+  auto-route: true
+  auto-detect-interface: true
+  dns-hijack:
+    - any:53
+
+dns:
+  enable: true
+  nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+
+# 示例：在这里加你的节点
+proxies: []
+
+proxy-groups: []
+
+rules:
+  - MATCH,DIRECT

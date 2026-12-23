@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""读写 mihomo 配置里的 mode / tun 字段（供 vpn 调用）"""
+import re, sys
+
+
+def load(p):
+    with open(p, encoding='utf-8') as f:
+        return f.read().split('\n')
+
+
+def save(p, lines):
+    with open(p, 'w', encoding='utf-8') as f:
+        f.write('\n'.join(lines))
+
+
+def find_block(lines, key):
+    start = None
+    for i, l in enumerate(lines):
+        if re.match(rf'^{re.escape(key)}\s*:', l):
+            start = i
+            break
+    if start is None:
+        return None
+    end = start + 1
+    while end < len(lines) and (lines[end].startswith((' ', '\t')) or lines[end].strip() == ''):
+        end += 1
+    return start, end
+
+
+def set_mode(p, val):
+    val = val.lower()
+    if val not in ('rule', 'global', 'direct'):
+        print('mode 只能是 rule / global / direct', file=sys.stderr)
+        sys.exit(1)
+    lines = load(p)
+    for i, l in enumerate(lines):
+        if re.match(r'^mode\s*:', l):
+            lines[i] = f'mode: {val}'
+            save(p, lines)
+            return
+    lines.append(f'mode: {val}')
+    save(p, lines)
+
+
+def set_tun(p, on):
+    lines = load(p)
+    block = [
+        'tun:',
+        f'  enable: {"true" if on else "false"}',
+        '  stack: system',
+        '  auto-route: true',
+        '  auto-detect-interface: true',
+        '  dns-hijack:',
+        '    - any:53',
+    ]
+    b = find_block(lines, 'tun')
+    if b:
+        lines[b[0]:b[1]] = block
+    else:
+        lines += block
+    save(p, lines)
+
+
+if __name__ == '__main__':
+    cmd, path = sys.argv[1], sys.argv[2]
+    arg = sys.argv[3] if len(sys.argv) > 3 else ''
+    if cmd == 'mode':
+        set_mode(path, arg)
+    elif cmd == 'tun':
+        set_tun(path, arg == 'on')
+    else:
+        print('usage: vpncfg mode|tun <path> <value>', file=sys.stderr)
+        sys.exit(1)

@@ -1,0 +1,507 @@
+#!/bin/bash
+# vpn —— 无 GUI 的 mihomo 终端控制台
+# 控制内核开关、系统代理、模式、TUN、节点、测速、配置、内核更新与卸载。
+set -u
+
+MIHOMO="/Library/PrivilegedHelperTools/mihomo"
+CONF_DIR="$HOME/.config/vpn"
+ACTIVE_FILE="$CONF_DIR/.active-config"   # 当前生效的配置文件路径
+SEL_FILE="$CONF_DIR/.selected-node"      # 最近一次手动选择的节点名
+LOG="$CONF_DIR/logs/mihomo.log"
+API="http://127.0.0.1:9090"
+GH_LATEST="https://api.github.com/repos/MetaCubeX/mihomo/releases/latest"
+PROXY_HTTP="http://127.0.0.1:7890"
+ROOT_HELPER="/usr/local/bin/vpn-root"
+CFG_HELPER="$HOME/.local/bin/vpncfg"
+PING_HELPER="$HOME/.local/bin/vpnping"
+
+# 生效配置：VPN_CONFIG 环境变量 > .active-config > 默认 config.yaml
+if [ -n "${VPN_CONFIG:-}" ]; then
+  CONF="$VPN_CONFIG"
+elif [ -f "$ACTIVE_FILE" ]; then
+  CONF="$(cat "$ACTIVE_FILE")"
+else
+  CONF="$CONF_DIR/config.yaml"
+fi
+
+die() { echo "✗ $*" >&2; exit 1; }
+
+running() { pgrep -f "^$MIHOMO -d $CONF_DIR" >/dev/null 2>&1; }
+
+api_up() { curl -s --max-time 1 "$API/version" >/dev/null 2>&1; }
+
+need_root_helper() {
+  [ -x "$ROOT_HELPER" ] || die "缺少 ${ROOT_HELPER}，请先运行一次 install.sh"
+}
+
+# ---- 自动探测：系统网络服务名（有线/Wi-Fi 都可能） ----
+service_name() {
+  if [ -n "${VPN_SERVICE:-}" ]; then printf '%s' "$VPN_SERVICE"; return; fi
+  local dev port
+  dev=$(route -n get default 2>/dev/null | awk '/interface:/{print $2; exit}')
+  if [ -n "${dev:-}" ]; then
+    port=$(networksetup -listallhardwareports 2>/dev/null | awk -v d="$dev" '
+      /^Hardware Port:/ {p=substr($0, index($0,":")+2)}
+      /^Device:/ {if ($2==d) {print p; exit}}')
+    if [ -n "${port:-}" ] && networksetup -listallnetworkservices 2>/dev/null | grep -qxF "$port"; then
+      printf '%s' "$port"; return
+    fi
+  fi
+  networksetup -listallnetworkservices 2>/dev/null | tail -n +2 | grep -v '^\*' | head -1
+}
+
+# ---- 自动探测：主节点选择组名 ----
+# 优先用 VPN_GROUP 环境变量；否则取类型为 Selector、节点最多的组（排除 GLOBAL）。
+group_name() {
+  if [ -n "${VPN_GROUP:-}" ]; then printf '%s' "$VPN_GROUP"; return; fi
+  curl -s --max-time 3 "$API/proxies" 2>/dev/null | python3 -c "
+import sys, json
+try:
+    d = json.load(sys.stdin)['proxies']
+except Exception:
+    sys.exit(0)
+best = ''
+for name, p in d.items():
+    if p.get('type') == 'Selector' and name != 'GLOBAL':
+        if not best or len(p.get('all', [])) > len(d[best].get('all', [])):
+            best = name
+print(best)
+" 2>/dev/null
+}
+
+need_group() {
+  local g
+  g=$(group_name)
+  [ -n "$g" ] || die "找不到节点选择组（可设置环境变量 VPN_GROUP=组名 指定）"
+  printf '%s' "$g"
+}
+
+cmd_on() {
+  need_root_helper
+  sudo -n "$ROOT_HELPER" start "$CONF" || die "启动失败（检查日志: vpn log）"
+  # 内核起来后恢复上次手动选的节点（配置重载/换配置都会把选择重置成第一个）
+  for _ in $(seq 1 30); do api_up && break; sleep 0.1; done
+  apply_saved_node
+  echo "✓ 已开启  $(cmd_status_short)"
+}
+
+# 读取 .selected-node，把节点组切回上次手动选的节点；节点已不存在就跳过。
+apply_saved_node() {
+  [ -f "$SEL_FILE" ] || return 0
+  local want now group
+  want="$(cat "$SEL_FILE" 2>/dev/null)"
+  [ -n "$want" ] || return 0
+  api_up || return 0
+  group=$(group_name)
+  [ -n "$group" ] || return 0
+  now=$(curl -s --max-time 3 "$API/proxies" | VPN_GROUP="$group" python3 -c "
+import os, sys, json
+print(json.load(sys.stdin)['proxies'].get(os.environ['VPN_GROUP'], {}).get('now', ''))" 2>/dev/null)
+  [ "$now" = "$want" ] && return 0
+  local code
+  code=$(curl -s -o /dev/null -w "%{http_code}" -X PUT --max-time 3 \
+    "$API/proxies/$(GROUP="$group" python3 -c "import os, urllib.parse; print(urllib.parse.quote(os.environ['GROUP']))")" \
+    -d "$(WANT="$want" python3 -c "import os, json; print(json.dumps({'name': os.environ['WANT']}))")")
+  [ "$code" = "204" ] && echo "  ↺ 恢复上次节点: $want"
+  return 0
+}
+
+cmd_off() {
+  need_root_helper
+  sudo -n "$ROOT_HELPER" stop || die "关闭失败"
+  echo "✓ 已关闭  系统代理 $(proxy_state)"
+}
+
+cmd_status_short() {
+  local pid mem
+  if running; then
+    pid=$(pgrep -f "^$MIHOMO -d $CONF_DIR" | head -1)
+    mem=$(ps -o rss= -p "$pid" | awk '{printf "%.1f", $1/1024}')
+    echo "内核 pid $pid (${mem} MB) 系统代理 $(proxy_state)"
+  else
+    echo "内核未运行"
+  fi
+}
+
+proxy_state() { networksetup -getwebproxy "$(service_name)" 2>/dev/null | awk -F': ' '/^Enabled/{print $2}'; }
+
+cmd_status() {
+  if running; then
+    local pid mem
+    pid=$(pgrep -f "^$MIHOMO -d $CONF_DIR" | head -1)
+    mem=$(ps -o rss= -p "$pid" | awk '{printf "%.1f", $1/1024}')
+    echo "内核    : 运行中 (pid $pid, ${mem} MB, $(ps -o user= -p "$pid"))"
+  else
+    echo "内核    : 未运行"
+  fi
+  echo "系统代理: $(proxy_state)   端口 7890(http) / 7891(socks)"
+  echo "配置    : $CONF"
+  if api_up; then
+    local d
+    d=$(curl -s --max-time 3 "$API/configs")
+    echo "模式    : $(echo "$d" | python3 -c "import sys,json;print(json.load(sys.stdin).get('mode'))" 2>/dev/null)"
+    echo "TUN     : $(echo "$d" | python3 -c "import sys,json;t=json.load(sys.stdin).get('tun',{});print('on' if t.get('enable') else 'off')" 2>/dev/null)"
+    local g
+    g=$(group_name)
+    if [ -n "$g" ]; then
+      echo "当前节点: $(curl -s --max-time 2 "$API/proxies" | VPN_GROUP="$g" python3 -c "
+import os, sys, json
+print(json.load(sys.stdin)['proxies'].get(os.environ['VPN_GROUP'], {}).get('now', '?'))" 2>/dev/null)"
+    fi
+    echo -n "连通性  : "
+    curl -s -o /dev/null -w "google %{http_code} %{time_total}s\n" --max-time 6 -x http://127.0.0.1:7890 https://www.google.com/generate_204
+  fi
+}
+
+cmd_mode() {
+  local m="${1:-}"
+  [ -n "$m" ] || { echo "用法: vpn mode rule|global|direct"; return 1; }
+  api_up || die "内核未运行"
+  local code
+  code=$(curl -s -o /dev/null -w "%{http_code}" -X PATCH --max-time 3 "$API/configs" -d "{\"mode\":\"$m\"}")
+  [ "$code" = "204" ] || die "切换失败 (HTTP $code)"
+  "$CFG_HELPER" mode "$CONF" "$m" 2>/dev/null
+  echo "✓ 模式 = ${m}（已写入配置，重启后保持）"
+}
+
+cmd_tun() {
+  local v="${1:-}"
+  case "$v" in
+    on|off) ;;
+    *) echo "用法: vpn tun on|off"; return 1 ;;
+  esac
+  api_up || die "内核未运行"
+  local enable
+  enable=$([ "$v" = on ] && echo true || echo false)
+  local code
+  code=$(curl -s -o /dev/null -w "%{http_code}" -X PATCH --max-time 5 "$API/configs" \
+    -d "{\"tun\":{\"enable\":$enable,\"stack\":\"system\",\"auto-route\":true,\"auto-detect-interface\":true,\"dns-hijack\":[\"any:53\"]}}")
+  [ "$code" = "204" ] || die "切换失败 (HTTP $code)"
+  "$CFG_HELPER" tun "$CONF" "$v" 2>/dev/null
+  sleep 1
+  local now
+  now=$(curl -s --max-time 2 "$API/configs" | python3 -c "import sys,json;t=json.load(sys.stdin).get('tun',{});print('on' if t.get('enable') else 'off')" 2>/dev/null)
+  if [ "$now" = "$v" ]; then
+    echo "✓ TUN = $v"
+  else
+    echo "✗ TUN 实际为 ${now}（内核不是 root 时开不了 TUN，日志见 vpn log）"
+    return 1
+  fi
+}
+
+cmd_configs() {
+  echo "配置目录: $CONF_DIR"
+  for f in "$CONF_DIR"/*.yaml; do
+    [ -f "$f" ] || continue
+    if [ "$f" = "$CONF" ]; then
+      printf "  * %-32s %s\n" "$(basename "$f")" "$(du -h "$f" | cut -f1)"
+    else
+      printf "    %-32s %s\n" "$(basename "$f")" "$(du -h "$f" | cut -f1)"
+    fi
+  done
+}
+
+cmd_use() {
+  local name="${1:-}"
+  [ -n "$name" ] || { echo "用法: vpn use <配置名或路径>"; return 1; }
+  local path
+  if [ -f "$name" ]; then
+    path="$name"
+  else
+    path="$CONF_DIR/$name"
+  fi
+  [ -f "$path" ] || die "找不到配置: $path"
+  echo "$path" > "$ACTIVE_FILE"
+  CONF="$path"
+  echo "✓ 生效配置 → $path"
+  if api_up; then
+    local code
+    code=$(curl -s -o /dev/null -w "%{http_code}" -X PUT --max-time 5 "$API/configs?force=true" \
+      -d "$(P="$path" python3 -c "import os, json; print(json.dumps({'path': os.environ['P']}))")")
+    if [ "$code" = "204" ]; then echo "  已热重载"; apply_saved_node; else echo "  热重载失败 (HTTP $code)，可 vpn restart"; fi
+  fi
+}
+
+cmd_reload() {
+  api_up || die "内核未运行"
+  local code
+  code=$(curl -s -o /dev/null -w "%{http_code}" -X PUT --max-time 5 "$API/configs?force=true" \
+    -d "$(P="$CONF" python3 -c "import os, json; print(json.dumps({'path': os.environ['P']}))")")
+  [ "$code" = "204" ] || die "重载失败 (HTTP $code)"
+  echo "✓ 已重载 $CONF"
+  apply_saved_node
+}
+
+cmd_node() {
+  api_up || die "内核未运行"
+  local group
+  group=$(need_group)
+  if [ $# -eq 0 ]; then
+    curl -s --max-time 3 "$API/proxies" | VPN_GROUP="$group" python3 -c "
+import os, sys, json
+d = json.load(sys.stdin)['proxies']
+g = d.get(os.environ['VPN_GROUP'], {})
+print('组:', os.environ['VPN_GROUP'])
+print('当前:', g.get('now'))
+for i, n in enumerate(g.get('all', []), 1):
+    print(f'{i:3}. {n}')"
+    return
+  fi
+  local name="$*" code
+  # 纯数字 → 按 vpn node 列表里的序号取节点
+  if [[ "$name" =~ ^[0-9]+$ ]]; then
+    local idx="$name" resolved
+    resolved=$(curl -s --max-time 3 "$API/proxies" | VPN_GROUP="$group" IDX="$idx" python3 -c "
+import os, sys, json
+alln = json.load(sys.stdin)['proxies'].get(os.environ['VPN_GROUP'], {}).get('all', [])
+i = int(os.environ['IDX'])
+print(alln[i-1] if 1 <= i <= len(alln) else '')")
+    if [ -z "$resolved" ]; then
+      local total
+      total=$(curl -s --max-time 3 "$API/proxies" | VPN_GROUP="$group" python3 -c "
+import os, sys, json
+print(len(json.load(sys.stdin)['proxies'].get(os.environ['VPN_GROUP'], {}).get('all', [])))")
+      die "序号 ${idx} 超出范围（共 ${total} 个节点）"
+    fi
+    name="$resolved"
+  fi
+  code=$(curl -s -o /dev/null -w "%{http_code}" -X PUT --max-time 3 \
+    "$API/proxies/$(GROUP="$group" python3 -c "import os, urllib.parse; print(urllib.parse.quote(os.environ['GROUP']))")" \
+    -d "$(NAME="$name" python3 -c "import os, json; print(json.dumps({'name': os.environ['NAME']}))")")
+  if [ "$code" = "204" ]; then
+    printf '%s' "$name" > "$SEL_FILE"
+    echo "✓ 已切到: $name"
+  else
+    echo "✗ 切换失败 (HTTP $code)"
+  fi
+}
+
+cmd_ping() {
+  api_up || die "内核未运行"
+  echo "测速中…" >&2
+  "$PING_HELPER" list "${1:-}"
+}
+
+cmd_best() {
+  api_up || die "内核未运行"
+  echo "测速中…" >&2
+  local out name
+  out=$("$PING_HELPER" best) || die "没有可用节点"
+  name=${out%%$'\t'*}
+  cmd_node "$name"
+}
+
+cmd_restart() { cmd_off >/dev/null; sleep 1; cmd_on; }
+
+# ---- 内核更新 ----
+
+# 联网取数据：先直连，失败再走本机代理（GitHub 直连不稳时兜底）
+fetch() {  # fetch <curl 参数...>
+  curl -fsSL --max-time 30 "$@" 2>/dev/null && return 0
+  curl -fsSL --max-time 30 -x "$PROXY_HTTP" "$@" 2>/dev/null
+}
+
+kernel_ver() { "$MIHOMO" -v 2>/dev/null | head -1 | awk '{print $3}'; }
+
+# 输出：<最新 tag> <下载地址> <大小>
+latest_kernel() {
+  local arch json
+  case "$(uname -m)" in
+    x86_64) arch="amd64" ;;
+    arm64)  arch="arm64" ;;
+    *) return 1 ;;
+  esac
+  json=$(fetch "$GH_LATEST") || return 1
+  printf '%s' "$json" | ARCH="$arch" python3 -c "
+import os, json, sys
+d = json.load(sys.stdin)
+tag = d['tag_name']
+name = f'mihomo-darwin-{os.environ[\"ARCH\"]}-{tag}.gz'
+for a in d.get('assets', []):
+    if a['name'] == name:
+        print(tag, a['browser_download_url'], a['size'])
+        break
+else:
+    sys.exit(1)
+"
+}
+
+# 版本比较：$1 比 $2 新 → 0
+ver_newer() { python3 -c "
+import sys
+def v(s):
+    return tuple(int(x) for x in s.lstrip('v').split('-')[0].split('.'))
+sys.exit(0 if v(sys.argv[1]) > v(sys.argv[2]) else 1)" "$1" "$2"; }
+
+cmd_check_update() {
+  local cur tag info
+  cur=$(kernel_ver)
+  [ -n "$cur" ] || die "读不到当前内核版本（$MIHOMO -v 失败）"
+  info=$(latest_kernel) || die "查询 GitHub 失败（网络不通，可先 vpn on 再试）"
+  tag=$(echo "$info" | awk '{print $1}')
+  if ver_newer "$tag" "$cur"; then
+    echo "当前内核: $cur"
+    echo "最新版本: $tag"
+    echo "→ 有新版本，执行 vpn upgrade 更新"
+    return 0
+  fi
+  echo "✓ 已是最新: $cur"
+}
+
+cmd_upgrade() {
+  local cur tag url size tmp info
+  cur=$(kernel_ver)
+  [ -n "$cur" ] || die "读不到当前内核版本"
+  info=$(latest_kernel) || die "查询 GitHub 失败（网络不通，可先 vpn on 再试）"
+  tag=$(echo "$info" | awk '{print $1}')
+  url=$(echo "$info" | awk '{print $2}')
+  size=$(echo "$info" | awk '{print $3}')
+  if ! ver_newer "$tag" "$cur"; then
+    echo "✓ 已是最新: ${cur}（无需更新）"
+    return 0
+  fi
+  echo "准备更新: $cur → ${tag}（约 $(SIZE="$size" python3 -c "import os; print(round(int(os.environ['SIZE'])/1048576, 1))") MB）"
+  tmp=$(mktemp -d /tmp/mihomo-upgrade.XXXXXX)
+  UP_TMP="$tmp"
+  trap '[ -n "${UP_TMP:-}" ] && rm -rf "$UP_TMP"' EXIT
+  echo -n "下载中… "
+  fetch -o "$tmp/mihomo.gz" "$url" || die "下载失败"
+  gunzip -f "$tmp/mihomo.gz" || die "解压失败"
+  chmod 755 "$tmp/mihomo"
+  "$tmp/mihomo" -v >/dev/null 2>&1 || die "下载的文件不是可执行内核"
+  echo "完成"
+  sudo -n "$ROOT_HELPER" install-kernel "$tmp/mihomo" || die "安装失败（检查 ${ROOT_HELPER} 是否已包含 install-kernel 子命令）"
+  local now
+  now=$(kernel_ver)
+  if running; then
+    echo -n "重启内核… "
+    cmd_off >/dev/null 2>&1; sleep 1; cmd_on >/dev/null 2>&1
+    echo "完成"
+  fi
+  echo "✓ 内核已更新: $cur → ${now}（旧版备份在 ${MIHOMO}.bak）"
+}
+
+cmd_uninstall() {
+  local assume_yes=0
+  case "${1:-}" in -y|--yes) assume_yes=1 ;; esac
+  if [ "$assume_yes" -eq 0 ]; then
+    echo "将卸载以下全部内容："
+    echo "  • 内核      ${MIHOMO}（含 .bak 备份）"
+    echo "  • 开机自启  /Library/LaunchDaemons/com.vpn.mihomo.plist"
+    echo "  • root 助手 ${ROOT_HELPER} 与 /etc/sudoers.d/vpn"
+    echo "  • 配置目录  ${CONF_DIR}（配置、节点缓存、Geo 数据、日志）"
+    echo "  • 命令脚本  ~/.local/bin/{vpn,vpn-root,vpncfg,vpnping}"
+    echo
+    printf "确认全部删除？输入 yes 继续: "
+    read -r ans
+    [ "$ans" = "yes" ] || { echo "已取消"; return 0; }
+  fi
+
+  echo "→ 需要管理员权限（可能提示输入密码）"
+  sudo -v || die "无法获取管理员权限"
+
+  echo "→ 关闭 VPN（清系统代理 + 停内核）"
+  if [ -x "$ROOT_HELPER" ]; then
+    "$ROOT_HELPER" stop >/dev/null 2>&1 || true
+  fi
+  pkill -f "^$MIHOMO -d $CONF_DIR" 2>/dev/null || true
+  pkill -f "^$MIHOMO " 2>/dev/null || true
+
+  echo "→ 移除开机自启"
+  launchctl bootout system/com.vpn.mihomo 2>/dev/null || true
+  rm -f /Library/LaunchDaemons/com.vpn.mihomo.plist
+
+  echo "→ 移除内核与 root 助手"
+  rm -f "$MIHOMO" "${MIHOMO}.bak" "$ROOT_HELPER" /etc/sudoers.d/vpn /tmp/com.vpn.mihomo.plist
+
+  echo "→ 移除配置目录 ${CONF_DIR}"
+  rm -rf "$CONF_DIR"
+
+  echo "→ 移除命令脚本"
+  rm -f "$HOME/.local/bin/vpn" "$HOME/.local/bin/vpn-root" \
+        "$HOME/.local/bin/vpncfg" "$HOME/.local/bin/vpnping"
+
+  rm -f /tmp/vpn-boot.log
+  echo "✓ 已全部卸载（内核 / 自启 / sudoers / 配置 / 命令）"
+}
+
+cmd_help() {
+  cat <<'EOF'
+vpn —— 无 GUI 的 mihomo 终端控制台
+
+用法: vpn <命令> [参数]
+
+日常开关
+  on            开启：启动内核 + 设置系统代理
+  off           关闭：清除系统代理 + 停内核
+  restart       重启内核（重新读配置）
+  status        查看：内核/代理/配置/模式/TUN/节点/连通性
+
+模式切换
+  mode rule     规则模式（默认）
+  mode global   全局代理
+  mode direct   全部直连
+
+TUN 模式
+  tun on        开 TUN（接管所有流量，含非 HTTP）
+  tun off       关 TUN
+
+节点
+  node          列出所有节点（带序号），标出当前
+  node <序号>   按序号选节点，如: vpn node 1
+  node <名称>   按名称选节点，如: vpn node "🇯🇵 东京 01"
+  ping          全部节点测速，按延迟排序
+  ping <关键词> 只测含关键词的节点，如: vpn ping 香港
+  best          自动切到延迟最低的节点
+  （每次手动选择会记住，开/重启/重载后自动恢复）
+
+配置
+  configs       列出配置文件，* 标当前生效
+  use <配置>    切换配置并热重载，如: vpn use config.yaml
+  reload        改完 yaml 后重载
+  log [行数]    看日志，默认 30 行
+
+内核更新
+  check-update  检查 mihomo 内核是否有新版本（别名 check）
+  upgrade       下载并安装最新内核，自动重启（别名 update，旧版备份为 mihomo.bak）
+
+卸载
+  uninstall     卸载全部：内核 + 开机自启 + sudoers + 配置目录 + 命令脚本
+                （会要求输入 yes 确认；加 -y 跳过确认，例如: vpn uninstall -y）
+
+  help          显示本帮助（等同 --help / -h）
+
+环境变量
+  VPN_CONFIG    指定生效配置文件路径
+  VPN_GROUP     指定节点选择组名（默认自动探测）
+  VPN_SERVICE   指定系统网络服务名（默认自动探测）
+
+文件位置
+  配置目录   ~/.config/vpn/
+  生效配置   ~/.config/vpn/config.yaml
+  日志       ~/.config/vpn/logs/mihomo.log
+  内核       /Library/PrivilegedHelperTools/mihomo
+  自启       /Library/LaunchDaemons/com.vpn.mihomo.plist
+EOF
+}
+
+case "${1:-status}" in
+  on|start)    cmd_on ;;
+  off|stop)    cmd_off ;;
+  restart)     cmd_restart ;;
+  status|st)   cmd_status ;;
+  mode)        shift; cmd_mode "$@" ;;
+  tun)         shift; cmd_tun "$@" ;;
+  node)        shift; cmd_node "$@" ;;
+  configs|ls)  cmd_configs ;;
+  use)         shift; cmd_use "$@" ;;
+  reload)      cmd_reload ;;
+  ping|delay)  shift; cmd_ping "$@" ;;
+  best)        cmd_best ;;
+  log)         tail -n "${2:-30}" "$LOG" 2>/dev/null || echo "(无日志)" ;;
+  check-update|check) cmd_check_update ;;
+  upgrade|update)     cmd_upgrade ;;
+  uninstall|purge)    shift; cmd_uninstall "$@" ;;
+  help|-h|--help) cmd_help ;;
+  *) echo "未知命令: $1" >&2; cmd_help; exit 1 ;;
+esac

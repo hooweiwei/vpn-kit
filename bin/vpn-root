@@ -1,0 +1,110 @@
+#!/bin/bash
+# vpn-root —— root 侧助手：启停 mihomo 内核（root 才能开 TUN）+ 设置/清除系统代理 + 安装内核
+# 由 /etc/sudoers.d/vpn 授权当前用户免密调用 /usr/local/bin/vpn-root
+set -u
+
+MIHOMO="/Library/PrivilegedHelperTools/mihomo"
+REAL_USER="${SUDO_USER:-$(stat -f%Su /dev/console)}"
+REAL_HOME=$(eval echo "~$REAL_USER")
+# 开机自启（launchd）时没有 SUDO_USER，用 VPN_HOME 指定
+CONF_DIR="${VPN_HOME:-$REAL_HOME/.config/vpn}"
+HOST=127.0.0.1
+HTTP=7890
+SOCKS=7891
+BYPASS="127.0.0.1 localhost *.local 169.254/16 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16"
+LOG_DIR="$CONF_DIR/logs"
+LOG="$LOG_DIR/mihomo.log"
+API="http://127.0.0.1:9090"
+
+# 网络服务名：优先用 VPN_SERVICE 环境变量；否则自动探测默认路由所在网卡对应的服务
+# （有线 / Wi-Fi / 雷雳网卡都适用，不写死 Wi-Fi）
+detect_service() {
+  local dev port
+  dev=$(route -n get default 2>/dev/null | awk '/interface:/{print $2; exit}')
+  if [ -n "${dev:-}" ]; then
+    port=$(networksetup -listallhardwareports 2>/dev/null | awk -v d="$dev" '
+      /^Hardware Port:/ {p=substr($0, index($0,":")+2)}
+      /^Device:/ {if ($2==d) {print p; exit}}')
+    if [ -n "${port:-}" ] && networksetup -listallnetworkservices 2>/dev/null | grep -qxF "$port"; then
+      printf '%s' "$port"; return 0
+    fi
+  fi
+  networksetup -listallnetworkservices 2>/dev/null | tail -n +2 | grep -v '^\*' | head -1
+}
+SERVICE="${VPN_SERVICE:-$(detect_service)}"
+
+proxy_on() {
+  networksetup -setwebproxy "$SERVICE" "$HOST" "$HTTP" >/dev/null
+  networksetup -setsecurewebproxy "$SERVICE" "$HOST" "$HTTP" >/dev/null
+  networksetup -setsocksfirewallproxy "$SERVICE" "$HOST" "$SOCKS" >/dev/null
+  networksetup -setproxybypassdomains "$SERVICE" $BYPASS >/dev/null
+  networksetup -setwebproxystate "$SERVICE" on >/dev/null
+  networksetup -setsecurewebproxystate "$SERVICE" on >/dev/null
+  networksetup -setsocksfirewallproxystate "$SERVICE" on >/dev/null
+}
+
+proxy_off() {
+  networksetup -setwebproxystate "$SERVICE" off >/dev/null
+  networksetup -setsecurewebproxystate "$SERVICE" off >/dev/null
+  networksetup -setsocksfirewallproxystate "$SERVICE" off >/dev/null
+}
+
+wait_ready() {
+  for _ in $(seq 1 40); do
+    curl -s --max-time 1 "$API/version" >/dev/null 2>&1 && return 0
+    sleep 0.25
+  done
+  return 1
+}
+
+case "${1:-}" in
+  start)
+    CONF="${2:-}"
+    if [ -z "$CONF" ]; then
+      if [ -f "$CONF_DIR/.active-config" ]; then
+        CONF="$(cat "$CONF_DIR/.active-config")"
+      else
+        CONF="$CONF_DIR/config.yaml"
+      fi
+    fi
+    [ -f "$CONF" ] || { echo "找不到配置: $CONF" >&2; exit 1; }
+    pkill -f "^$MIHOMO -d $CONF_DIR" 2>/dev/null
+    sleep 0.4
+    mkdir -p "$LOG_DIR"
+    # macOS 没有 setsid 命令，用 python 的 start_new_session 做真正的脱离
+    /usr/bin/python3 - "$MIHOMO" "$CONF_DIR" "$CONF" "$LOG" <<'PYEOF'
+import subprocess, sys
+mihomo, conf_dir, conf, log = sys.argv[1:5]
+with open(log, 'a') as f:
+    subprocess.Popen([mihomo, '-d', conf_dir, '-f', conf],
+                     stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT,
+                     start_new_session=True, close_fds=True)
+PYEOF
+    wait_ready || { echo "内核启动失败，看 $LOG" >&2; exit 1; }
+    proxy_on
+    ;;
+  stop)
+    proxy_off
+    pkill -f "^$MIHOMO -d $CONF_DIR" 2>/dev/null
+    # 给内核最多 2s 优雅退出（落盘 cache.db 保留节点选择），超时才强杀
+    for _ in $(seq 1 20); do
+      pgrep -f "^$MIHOMO -d $CONF_DIR" >/dev/null 2>&1 || break
+      sleep 0.1
+    done
+    pkill -9 -f "^$MIHOMO -d $CONF_DIR" 2>/dev/null
+    ;;
+  proxy-on)  proxy_on ;;
+  proxy-off) proxy_off ;;
+  install-kernel)
+    # 安装新版 mihomo 内核：校验可执行 → 备份旧版 → 覆盖（root:wheel 755）
+    NEW="${2:-}"
+    [ -f "$NEW" ] || { echo "找不到新内核文件: $NEW" >&2; exit 1; }
+    chmod 755 "$NEW" 2>/dev/null
+    "$NEW" -v >/dev/null 2>&1 || { echo "不是可执行的内核文件: $NEW" >&2; exit 1; }
+    if [ -f "$MIHOMO" ]; then cp -p "$MIHOMO" "$MIHOMO.bak" 2>/dev/null; fi
+    install -o root -g wheel -m 755 "$NEW" "$MIHOMO" || { echo "安装失败" >&2; exit 1; }
+    echo "installed $("$MIHOMO" -v 2>/dev/null | head -1 | awk '{print $3}')"
+    ;;
+  *) echo "usage: vpn-root start [conf] | stop | proxy-on | proxy-off | install-kernel <bin>" >&2; exit 1 ;;
+esac
+exit 0

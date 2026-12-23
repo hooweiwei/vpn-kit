@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""节点测速（供 vpn ping / vpn best 调用）
+
+节点组自动探测：优先环境变量 VPN_GROUP，否则取类型为 Selector 且节点最多的组（排除 GLOBAL）。
+"""
+import json
+import os
+import sys
+import urllib.parse
+import urllib.request
+
+API = "http://127.0.0.1:9090"
+
+
+def get(path):
+    with urllib.request.urlopen(API + path, timeout=60) as r:
+        return json.load(r)
+
+
+def detect_group():
+    """返回 (组名, 组对象)。"""
+    env = os.environ.get("VPN_GROUP")
+    if env:
+        return env
+    proxies = get("/proxies")["proxies"]
+    best = ""
+    for name, p in proxies.items():
+        if p.get("type") == "Selector" and name != "GLOBAL":
+            if not best or len(p.get("all", [])) > len(proxies[best].get("all", [])):
+                best = name
+    return best
+
+
+def main():
+    mode = sys.argv[1] if len(sys.argv) > 1 else "list"
+    filt = sys.argv[2] if len(sys.argv) > 2 else ""
+    timeout = 5000
+    url = "http://www.gstatic.com/generate_204"
+
+    group = detect_group()
+    if not group:
+        print("找不到节点选择组（可用 VPN_GROUP=组名 指定）", file=sys.stderr)
+        sys.exit(1)
+
+    q = urllib.parse.quote(group)
+    try:
+        delay = get(f"/group/{q}/delay?timeout={timeout}&url={urllib.parse.quote(url, safe='')}")
+    except Exception as e:
+        print(f"测速失败: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    if mode == "best":
+        cand = {k: v for k, v in delay.items()
+                if isinstance(v, int) and k not in ("DIRECT", "REJECT", "PASS")}
+        if not cand:
+            print("没有可用节点", file=sys.stderr)
+            sys.exit(1)
+        name = min(cand, key=cand.get)
+        print(f"{name}\t{cand[name]}")
+        return
+
+    proxies = get("/proxies")["proxies"]
+    now = proxies.get(group, {}).get("now")
+    allnodes = proxies.get(group, {}).get("all", [])
+
+    rows = []
+    for n in allnodes:
+        if filt and filt not in n:
+            continue
+        d = delay.get(n)
+        rows.append((d if isinstance(d, int) else 99999, n))
+    rows.sort(key=lambda x: x[0])
+
+    if not rows:
+        print("没有匹配的节点")
+        return
+
+    ok = [r for r in rows if r[0] < 99999]
+    fail = [r for r in rows if r[0] >= 99999]
+    for d, n in ok:
+        mark = "*" if n == now else " "
+        print(f"{mark} {d:5d} ms  {n}")
+    for _, n in fail:
+        mark = "*" if n == now else " "
+        print(f"{mark}   timeout  {n}")
+    print(f"\n共 {len(rows)} 个节点，可用 {len(ok)} 个；当前: {now}")
+
+
+if __name__ == "__main__":
+    main()

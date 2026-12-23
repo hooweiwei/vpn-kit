@@ -1,0 +1,137 @@
+#!/bin/bash
+# vpn-kit 安装脚本（macOS，Intel / Apple Silicon 均可）
+#
+# 用法:
+#   bash install.sh                # 自动下载最新 mihomo 内核
+#   bash install.sh --kernel <路径> # 使用本地已有的 mihomo 二进制
+#
+# 做的事:
+#   1. 安装命令到 ~/.local/bin（vpn / vpn-root / vpncfg / vpnping）
+#   2. 准备配置目录 ~/.config/vpn（没有配置时复制示例 config.yaml）
+#   3. 安装 root 助手 /usr/local/bin/vpn-root + /etc/sudoers.d/vpn（免密）
+#   4. 安装内核到 /Library/PrivilegedHelperTools/mihomo
+#   5. 安装开机自启 LaunchDaemon（com.vpn.mihomo）
+#   6. 启动内核并打印 vpn status
+set -euo pipefail
+
+KIT="$(cd "$(dirname "$0")" && pwd)"
+USER_NAME="$(whoami)"
+HOME_DIR="$HOME"
+BIN_DIR="$HOME_DIR/.local/bin"
+CONF_DIR="$HOME_DIR/.config/vpn"
+ARCH="$(uname -m)"
+
+LABEL="com.vpn.mihomo"
+PLIST_DST="/Library/LaunchDaemons/$LABEL.plist"
+KERNEL_DST="/Library/PrivilegedHelperTools/mihomo"
+ROOT_HELPER_DST="/usr/local/bin/vpn-root"
+SUDOERS="/etc/sudoers.d/vpn"
+
+KERNEL_SRC="${KERNEL_FILE:-}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --kernel) KERNEL_SRC="${2:-}"; shift 2 ;;
+    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
+    *) echo "未知参数: $1" >&2; exit 1 ;;
+  esac
+done
+
+echo "== vpn-kit 安装（用户: $USER_NAME，架构: $ARCH）=="
+
+# 1. 准备内核二进制
+TMP_KERNEL=""
+if [ -z "$KERNEL_SRC" ]; then
+  case "$ARCH" in
+    x86_64) MIHOMO_ARCH="amd64" ;;
+    arm64)  MIHOMO_ARCH="arm64" ;;
+    *) echo "✗ 不支持的架构: $ARCH" >&2; exit 1 ;;
+  esac
+  echo "→ 查询最新 mihomo 版本…"
+  API_JSON="$(curl -fsSL --max-time 20 https://api.github.com/repos/MetaCubeX/mihomo/releases/latest || true)"
+  if [ -z "$API_JSON" ]; then
+    echo "✗ 无法访问 GitHub（可先开启代理，或用 --kernel 指定本地内核文件）" >&2
+    exit 1
+  fi
+  TAG="$(printf '%s' "$API_JSON" | python3 -c "import sys,json;print(json.load(sys.stdin)['tag_name'])")"
+  URL="$(printf '%s' "$API_JSON" | MIHOMO_ARCH="$MIHOMO_ARCH" python3 -c "
+import os, json, sys
+d = json.load(sys.stdin); tag = d['tag_name']
+name = f'mihomo-darwin-{os.environ[\"MIHOMO_ARCH\"]}-{tag}.gz'
+for a in d.get('assets', []):
+    if a['name'] == name:
+        print(a['browser_download_url']); break
+")"
+  [ -n "$URL" ] || { echo "✗ 找不到当前架构的发布包" >&2; exit 1; }
+  echo "→ 下载 mihomo $TAG ($MIHOMO_ARCH)…"
+  TMP_KERNEL="$(mktemp -d /tmp/vpn-kit-kernel.XXXXXX)"
+  curl -fsSL --max-time 180 -o "$TMP_KERNEL/mihomo.gz" "$URL"
+  gunzip -f "$TMP_KERNEL/mihomo.gz"
+  chmod 755 "$TMP_KERNEL/mihomo"
+  KERNEL_SRC="$TMP_KERNEL/mihomo"
+fi
+[ -f "$KERNEL_SRC" ] || { echo "✗ 内核文件不存在: $KERNEL_SRC" >&2; exit 1; }
+chmod 755 "$KERNEL_SRC" 2>/dev/null || true
+"$KERNEL_SRC" -v >/dev/null 2>&1 || { echo "✗ 不是可执行的 mihomo 内核: $KERNEL_SRC" >&2; exit 1; }
+echo "→ 内核: $("$KERNEL_SRC" -v | head -1)"
+
+# 2. 安装命令脚本
+echo "→ 安装命令到 $BIN_DIR"
+mkdir -p "$BIN_DIR"
+install -m 755 "$KIT/bin/vpn" "$KIT/bin/vpn-root" "$KIT/bin/vpncfg" "$KIT/bin/vpnping" "$BIN_DIR/"
+
+# 3. 配置目录（没有配置就放示例）
+echo "→ 准备配置目录 $CONF_DIR"
+mkdir -p "$CONF_DIR/logs"
+if [ ! -f "$CONF_DIR/config.yaml" ]; then
+  cp "$KIT/examples/config.yaml" "$CONF_DIR/config.yaml"
+  echo "  已放置示例配置 config.yaml —— 请填入你自己的节点（proxies / proxy-groups / rules）"
+else
+  echo "  已有配置，保持不变"
+fi
+
+# 4. PATH
+if ! grep -q 'HOME/.local/bin' "$HOME_DIR/.zshrc" 2>/dev/null; then
+  printf '\nexport PATH="$HOME/.local/bin:$PATH"\n' >> "$HOME_DIR/.zshrc"
+  echo "→ 已把 ~/.local/bin 加入 PATH（~/.zshrc）"
+fi
+
+# 5. 端口占用检查
+if lsof -nP -iTCP:7890 -sTCP:LISTEN >/dev/null 2>&1; then
+  echo "⚠ 端口 7890 已被占用："
+  lsof -nP -iTCP:7890 -sTCP:LISTEN | tail -n +2
+  echo "  请先退出/卸载其他代理软件（ClashX、Clash Verge 等）再重跑"
+  exit 1
+fi
+
+# 6. root 助手 + sudoers（需要一次管理员密码）
+echo "→ 安装 root 助手（需要输入一次管理员密码）"
+sudo install -o root -g wheel -m 755 "$BIN_DIR/vpn-root" "$ROOT_HELPER_DST"
+
+echo "→ 写入 sudoers（仅允许 $USER_NAME 免密调用 $ROOT_HELPER_DST）"
+printf '%s ALL=(root) NOPASSWD: %s\n' "$USER_NAME" "$ROOT_HELPER_DST" | sudo tee "$SUDOERS" >/dev/null
+sudo chmod 440 "$SUDOERS"
+sudo visudo -c -f "$SUDOERS" >/dev/null
+
+# 7. 内核
+echo "→ 安装内核到 $KERNEL_DST"
+sudo mkdir -p "$(dirname "$KERNEL_DST")"
+sudo install -o root -g wheel -m 755 "$KERNEL_SRC" "$KERNEL_DST"
+
+# 8. 开机自启（VPN_HOME 指向当前用户配置目录）
+echo "→ 安装开机自启 LaunchDaemon"
+sed "s#__VPN_HOME__#$CONF_DIR#g" "$KIT/launchd/$LABEL.plist" > "/tmp/$LABEL.plist"
+sudo install -o root -g wheel -m 644 "/tmp/$LABEL.plist" "$PLIST_DST"
+sudo launchctl bootout "system/$LABEL" 2>/dev/null || true
+sleep 1
+sudo launchctl bootstrap system "$PLIST_DST"
+
+# 9. 清理临时文件 + 验证
+[ -n "$TMP_KERNEL" ] && rm -rf "$TMP_KERNEL"
+echo "→ 等待内核启动…"
+sleep 3
+"$BIN_DIR/vpn" status || true
+
+echo
+echo "✓ 安装完成"
+echo "  日常命令: vpn on | off | status | node 28 | ping 香港 | check-update | upgrade"
+echo "  若提示 command not found: 先执行 source ~/.zshrc"
