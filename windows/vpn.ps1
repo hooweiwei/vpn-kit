@@ -131,7 +131,7 @@ function Apply-SavedNode {
 }
 
 function Cmd-On {
-  if (-not (Test-Path $Kernel)) { Die "找不到内核 $Kernel，请先运行 install.ps1" }
+  if (-not (Test-Path $Kernel)) { Die "找不到内核 ${Kernel}，请先运行 install.ps1" }
   $r = Invoke-Root "start" $Conf
   if (-not $r.ok) { Die ("启动失败: " + $r.text) }
   Start-Sleep -Milliseconds 500
@@ -397,7 +397,7 @@ function Cmd-Upgrade {
   if (-not $cur) { Die "读不到当前内核版本" }
   $latest = Get-LatestKernel
   if (-not $latest) { Die "查询 GitHub 失败（网络不通，可先 vpn on 再试）" }
-  if (-not (Compare-Version $latest.tag $cur)) { Write-Host ("✓ 已是最新: $cur（无需更新）"); return }
+  if (-not (Compare-Version $latest.tag $cur)) { Write-Host ("✓ 已是最新: ${cur}（无需更新）"); return }
   $mb = [math]::Round($latest.size / 1MB, 1)
   Write-Host ("准备更新: $cur → $($latest.tag)（约 $mb MB）")
   $tmp = Join-Path $env:TEMP ("vpn-upgrade-" + [guid]::NewGuid().ToString("N"))

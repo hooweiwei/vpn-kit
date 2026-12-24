@@ -7,7 +7,7 @@
   <key>ProgramArguments</key>
   <array>
     <string>/usr/local/bin/vpn-root</string>
-    <string>start</string>
+    <string>start-if-needed</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>

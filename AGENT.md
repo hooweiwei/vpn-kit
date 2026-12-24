@@ -12,7 +12,8 @@
 ### macOS
 
 ```bash
-cd <vpn-kit 目录>
+git clone https://github.com/hooweiwei/vpn-kit.git
+cd vpn-kit
 bash install.sh
 ```
 
@@ -27,7 +28,8 @@ bash install.sh --kernel /path/to/mihomo
 ### Windows
 
 ```powershell
-cd <vpn-kit 目录>
+git clone https://github.com/hooweiwei/vpn-kit.git
+cd vpn-kit
 powershell -ExecutionPolicy Bypass -File windows\install.ps1
 # 无法访问 GitHub 时：
 powershell -ExecutionPolicy Bypass -File windows\install.ps1 -KernelFile D:\mihomo.exe
@@ -62,7 +64,7 @@ PATH：`install.sh` 会自动往 `~/.zshrc` 追加 `export PATH="$HOME/.local/bi
 
 | 现象 | 处理 |
 |---|---|
-| 端口 7890 被占用 | `lsof -nP -iTCP:7890 -sTCP:LISTEN`，让用户退出/卸载其它代理客户端 |
+| 端口 7890、7891 或 9090 被占用 | `sudo /usr/local/bin/vpn-root check-ports` 查看外部进程 PID，退出相应代理客户端后重试 |
 | `vpn status` 系统代理 No | `networksetup -listallnetworkservices` 看服务名，用 `VPN_SERVICE=... vpn on` |
 | 内核启动失败 | `vpn log`；检查 `~/.config/vpn/config.yaml` 语法（`/Library/PrivilegedHelperTools/mihomo -t -d ~/.config/vpn -f ~/.config/vpn/config.yaml`） |
 | TUN 是 off | 必须由 `vpn on`（root）启动；确认 `vpn status` 里内核 user 是 root |

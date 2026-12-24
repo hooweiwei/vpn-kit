@@ -10,10 +10,11 @@ import urllib.parse
 import urllib.request
 
 API = "http://127.0.0.1:9090"
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def get(path):
-    with urllib.request.urlopen(API + path, timeout=60) as r:
+    with OPENER.open(API + path, timeout=60) as r:
         return json.load(r)
 
 

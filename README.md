@@ -59,7 +59,7 @@ vpn-kit/
 要求：macOS（Intel 或 Apple Silicon）、已装 Xcode Command Line Tools（自带 `python3`、`curl`、`networksetup`）。
 
 ```bash
-git clone <this-repo> vpn-kit
+git clone https://github.com/hooweiwei/vpn-kit.git
 cd vpn-kit
 bash install.sh
 ```
@@ -71,15 +71,18 @@ bash install.sh
 3. 准备 `~/.config/vpn/`（没有配置时放示例 `config.yaml`）
 4. 装 root 助手 `/usr/local/bin/vpn-root` 与 `/etc/sudoers.d/vpn`（仅允许当前用户免密调用这一个命令）
 5. 装内核到 `/Library/PrivilegedHelperTools/mihomo`（root:wheel 755）
-6. 装 LaunchDaemon `/Library/LaunchDaemons/com.vpn.mihomo.plist` 并启动
+6. 验证内核与三个端口就绪，再加载开机自启 LaunchDaemon `/Library/LaunchDaemons/com.vpn.mihomo.plist`
 
-过程中需要输入一次管理员密码。
+过程中需要管理员权限。安装会检查 TCP 7890、7891 和 9090，若被占用，请先退出 ClashX、Clash Verge 等程序后重试。
+
+首次安装会启动示例配置，其中没有代理节点，所有流量按 `MATCH,DIRECT` 直连。导入自己的订阅后执行 `vpn restart`。
 
 ## Windows 安装
 
 在 PowerShell 里（脚本会自动弹 UAC 提权）：
 
 ```powershell
+git clone https://github.com/hooweiwei/vpn-kit.git
 cd vpn-kit
 powershell -ExecutionPolicy Bypass -File windows\install.ps1
 ```
@@ -110,7 +113,13 @@ proxy-groups: [...]        # 你的策略组（含一个 Selector 组用于 vpn 
 rules: [...]
 ```
 
-> 大多数机场的 Clash/mihomo 订阅 YAML 可以直接用。脚本会自动找出节点最多的 `Selector` 组作为「节点选择组」；也可以 `VPN_GROUP=组名` 手动指定。
+导入整份 Clash/mihomo 订阅 YAML 时，请检查以下配置。
+
+- HTTP 使用 `mixed-port: 7890` 或 `port: 7890`，SOCKS 使用 `socks-port: 7891`。
+- 控制接口使用 `external-controller: 127.0.0.1:9090`。
+- 如需 TUN 或内核记住上次选择的节点，请检查或补上示例里的 `tun:` 和 `profile.store-selected: true`。
+
+脚本会自动找出节点最多的 `Selector` 组作为「节点选择组」。也可以用 `VPN_GROUP=组名` 手动指定。
 
 改完配置后：
 
@@ -164,11 +173,11 @@ vpn restart       # 或重启内核
 
 - `vpn on` → `sudo -n /usr/local/bin/vpn-root start [配置]`
   - 用 `python3` 的 `start_new_session=True` 让内核脱离终端在后台运行（macOS 没有 `setsid`）
-  - 等控制接口 `127.0.0.1:9090` 就绪
+  - 等待最多 60 秒，确认新内核监听 7890、7891、9090 且控制接口可用。启动失败时会结束本次启动的内核
   - `networksetup` 设置 HTTP/HTTPS/SOCKS 系统代理与 bypass 列表
-- `vpn off` → 清系统代理，先 `SIGTERM` 等内核最多 2 秒优雅退出（落盘 `cache.db` 保留节点选择），再强杀
+- `vpn off` → 清系统代理，先 `SIGTERM` 等内核最多约 3 秒优雅退出（落盘 `cache.db` 保留节点选择），再强杀
 - 状态与切换走 mihomo 的 REST API（`/proxies`、`/configs`、`/group/.../delay`）
-- 开机自启：LaunchDaemon 以 root 直接跑 `/usr/local/bin/vpn-root start`（环境变量 `VPN_HOME` 指定配置目录）
+- 开机自启：LaunchDaemon 以 root 执行 `/usr/local/bin/vpn-root start-if-needed`（环境变量 `VPN_HOME` 指定配置目录）
 
 ## 卸载
 
@@ -181,7 +190,9 @@ vpn uninstall -y     # 跳过确认
 
 ## 常见问题
 
-**端口 7890 被占用？** 先退出/卸载其它代理软件（ClashX、Clash Verge、FlClash 等），它们会抢系统代理和端口。
+**端口 7890、7891 或 9090 被占用？** 先退出占用端口的代理软件（ClashX、Clash Verge、FlClash 等），然后重试。
+
+**首次启动提示下载 Geo 数据？** 内核首次读取含 Geo 规则的配置时可能需要下载对应数据库。如果 60 秒内未就绪，用 `vpn log` 查看下载错误，确认网络可访问 Geo 数据源后重试。
 
 **系统代理没设上？** 一般是网络服务名没匹配到，`VPN_SERVICE="以太网" vpn on` 显式指定（`networksetup -listallnetworkservices` 可看列表）。
 

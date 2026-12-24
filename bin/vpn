@@ -26,9 +26,11 @@ fi
 
 die() { echo "✗ $*" >&2; exit 1; }
 
-running() { pgrep -f "^$MIHOMO -d $CONF_DIR" >/dev/null 2>&1; }
+ready_pid() { sudo -n "$ROOT_HELPER" status 2>/dev/null; }
 
-api_up() { curl -s --max-time 1 "$API/version" >/dev/null 2>&1; }
+api_up() { ready_pid >/dev/null; }
+
+api_curl() { curl --noproxy '*' "$@"; }
 
 need_root_helper() {
   [ -x "$ROOT_HELPER" ] || die "缺少 ${ROOT_HELPER}，请先运行一次 install.sh"
@@ -54,7 +56,7 @@ service_name() {
 # 优先用 VPN_GROUP 环境变量；否则取类型为 Selector、节点最多的组（排除 GLOBAL）。
 group_name() {
   if [ -n "${VPN_GROUP:-}" ]; then printf '%s' "$VPN_GROUP"; return; fi
-  curl -s --max-time 3 "$API/proxies" 2>/dev/null | python3 -c "
+  api_curl -s --max-time 3 "$API/proxies" 2>/dev/null | python3 -c "
 import sys, json
 try:
     d = json.load(sys.stdin)['proxies']
@@ -80,7 +82,6 @@ cmd_on() {
   need_root_helper
   sudo -n "$ROOT_HELPER" start "$CONF" || die "启动失败（检查日志: vpn log）"
   # 内核起来后恢复上次手动选的节点（配置重载/换配置都会把选择重置成第一个）
-  for _ in $(seq 1 30); do api_up && break; sleep 0.1; done
   apply_saved_node
   echo "✓ 已开启  $(cmd_status_short)"
 }
@@ -94,12 +95,12 @@ apply_saved_node() {
   api_up || return 0
   group=$(group_name)
   [ -n "$group" ] || return 0
-  now=$(curl -s --max-time 3 "$API/proxies" | VPN_GROUP="$group" python3 -c "
+  now=$(api_curl -s --max-time 3 "$API/proxies" | VPN_GROUP="$group" python3 -c "
 import os, sys, json
 print(json.load(sys.stdin)['proxies'].get(os.environ['VPN_GROUP'], {}).get('now', ''))" 2>/dev/null)
   [ "$now" = "$want" ] && return 0
   local code
-  code=$(curl -s -o /dev/null -w "%{http_code}" -X PUT --max-time 3 \
+  code=$(api_curl -s -o /dev/null -w "%{http_code}" -X PUT --max-time 3 \
     "$API/proxies/$(GROUP="$group" python3 -c "import os, urllib.parse; print(urllib.parse.quote(os.environ['GROUP']))")" \
     -d "$(WANT="$want" python3 -c "import os, json; print(json.dumps({'name': os.environ['WANT']}))")")
   [ "$code" = "204" ] && echo "  ↺ 恢复上次节点: $want"
@@ -114,8 +115,7 @@ cmd_off() {
 
 cmd_status_short() {
   local pid mem
-  if running; then
-    pid=$(pgrep -f "^$MIHOMO -d $CONF_DIR" | head -1)
+  if pid=$(ready_pid); then
     mem=$(ps -o rss= -p "$pid" | awk '{printf "%.1f", $1/1024}')
     echo "内核 pid $pid (${mem} MB) 系统代理 $(proxy_state)"
   else
@@ -126,9 +126,8 @@ cmd_status_short() {
 proxy_state() { networksetup -getwebproxy "$(service_name)" 2>/dev/null | awk -F': ' '/^Enabled/{print $2}'; }
 
 cmd_status() {
-  if running; then
-    local pid mem
-    pid=$(pgrep -f "^$MIHOMO -d $CONF_DIR" | head -1)
+  local pid mem
+  if pid=$(ready_pid); then
     mem=$(ps -o rss= -p "$pid" | awk '{printf "%.1f", $1/1024}')
     echo "内核    : 运行中 (pid $pid, ${mem} MB, $(ps -o user= -p "$pid"))"
   else
@@ -136,20 +135,20 @@ cmd_status() {
   fi
   echo "系统代理: $(proxy_state)   端口 7890(http) / 7891(socks)"
   echo "配置    : $CONF"
-  if api_up; then
+  if [ -n "$pid" ]; then
     local d
-    d=$(curl -s --max-time 3 "$API/configs")
+    d=$(api_curl -s --max-time 3 "$API/configs")
     echo "模式    : $(echo "$d" | python3 -c "import sys,json;print(json.load(sys.stdin).get('mode'))" 2>/dev/null)"
     echo "TUN     : $(echo "$d" | python3 -c "import sys,json;t=json.load(sys.stdin).get('tun',{});print('on' if t.get('enable') else 'off')" 2>/dev/null)"
     local g
     g=$(group_name)
     if [ -n "$g" ]; then
-      echo "当前节点: $(curl -s --max-time 2 "$API/proxies" | VPN_GROUP="$g" python3 -c "
+      echo "当前节点: $(api_curl -s --max-time 2 "$API/proxies" | VPN_GROUP="$g" python3 -c "
 import os, sys, json
 print(json.load(sys.stdin)['proxies'].get(os.environ['VPN_GROUP'], {}).get('now', '?'))" 2>/dev/null)"
     fi
     echo -n "连通性  : "
-    curl -s -o /dev/null -w "google %{http_code} %{time_total}s\n" --max-time 6 -x http://127.0.0.1:7890 https://www.google.com/generate_204
+    curl -s -o /dev/null -w "google %{http_code} %{time_total}s\n" --max-time 6 -x http://127.0.0.1:7890 https://www.google.com/generate_204 || true
   fi
 }
 
@@ -158,7 +157,7 @@ cmd_mode() {
   [ -n "$m" ] || { echo "用法: vpn mode rule|global|direct"; return 1; }
   api_up || die "内核未运行"
   local code
-  code=$(curl -s -o /dev/null -w "%{http_code}" -X PATCH --max-time 3 "$API/configs" -d "{\"mode\":\"$m\"}")
+  code=$(api_curl -s -o /dev/null -w "%{http_code}" -X PATCH --max-time 3 "$API/configs" -d "{\"mode\":\"$m\"}")
   [ "$code" = "204" ] || die "切换失败 (HTTP $code)"
   "$CFG_HELPER" mode "$CONF" "$m" 2>/dev/null
   echo "✓ 模式 = ${m}（已写入配置，重启后保持）"
@@ -174,13 +173,13 @@ cmd_tun() {
   local enable
   enable=$([ "$v" = on ] && echo true || echo false)
   local code
-  code=$(curl -s -o /dev/null -w "%{http_code}" -X PATCH --max-time 5 "$API/configs" \
+  code=$(api_curl -s -o /dev/null -w "%{http_code}" -X PATCH --max-time 5 "$API/configs" \
     -d "{\"tun\":{\"enable\":$enable,\"stack\":\"system\",\"auto-route\":true,\"auto-detect-interface\":true,\"dns-hijack\":[\"any:53\"]}}")
   [ "$code" = "204" ] || die "切换失败 (HTTP $code)"
   "$CFG_HELPER" tun "$CONF" "$v" 2>/dev/null
   sleep 1
   local now
-  now=$(curl -s --max-time 2 "$API/configs" | python3 -c "import sys,json;t=json.load(sys.stdin).get('tun',{});print('on' if t.get('enable') else 'off')" 2>/dev/null)
+  now=$(api_curl -s --max-time 2 "$API/configs" | python3 -c "import sys,json;t=json.load(sys.stdin).get('tun',{});print('on' if t.get('enable') else 'off')" 2>/dev/null)
   if [ "$now" = "$v" ]; then
     echo "✓ TUN = $v"
   else
@@ -216,7 +215,7 @@ cmd_use() {
   echo "✓ 生效配置 → $path"
   if api_up; then
     local code
-    code=$(curl -s -o /dev/null -w "%{http_code}" -X PUT --max-time 5 "$API/configs?force=true" \
+    code=$(api_curl -s -o /dev/null -w "%{http_code}" -X PUT --max-time 5 "$API/configs?force=true" \
       -d "$(P="$path" python3 -c "import os, json; print(json.dumps({'path': os.environ['P']}))")")
     if [ "$code" = "204" ]; then echo "  已热重载"; apply_saved_node; else echo "  热重载失败 (HTTP $code)，可 vpn restart"; fi
   fi
@@ -225,7 +224,7 @@ cmd_use() {
 cmd_reload() {
   api_up || die "内核未运行"
   local code
-  code=$(curl -s -o /dev/null -w "%{http_code}" -X PUT --max-time 5 "$API/configs?force=true" \
+  code=$(api_curl -s -o /dev/null -w "%{http_code}" -X PUT --max-time 5 "$API/configs?force=true" \
     -d "$(P="$CONF" python3 -c "import os, json; print(json.dumps({'path': os.environ['P']}))")")
   [ "$code" = "204" ] || die "重载失败 (HTTP $code)"
   echo "✓ 已重载 $CONF"
@@ -237,7 +236,7 @@ cmd_node() {
   local group
   group=$(need_group)
   if [ $# -eq 0 ]; then
-    curl -s --max-time 3 "$API/proxies" | VPN_GROUP="$group" python3 -c "
+    api_curl -s --max-time 3 "$API/proxies" | VPN_GROUP="$group" python3 -c "
 import os, sys, json
 d = json.load(sys.stdin)['proxies']
 g = d.get(os.environ['VPN_GROUP'], {})
@@ -251,21 +250,21 @@ for i, n in enumerate(g.get('all', []), 1):
   # 纯数字 → 按 vpn node 列表里的序号取节点
   if [[ "$name" =~ ^[0-9]+$ ]]; then
     local idx="$name" resolved
-    resolved=$(curl -s --max-time 3 "$API/proxies" | VPN_GROUP="$group" IDX="$idx" python3 -c "
+    resolved=$(api_curl -s --max-time 3 "$API/proxies" | VPN_GROUP="$group" IDX="$idx" python3 -c "
 import os, sys, json
 alln = json.load(sys.stdin)['proxies'].get(os.environ['VPN_GROUP'], {}).get('all', [])
 i = int(os.environ['IDX'])
 print(alln[i-1] if 1 <= i <= len(alln) else '')")
     if [ -z "$resolved" ]; then
       local total
-      total=$(curl -s --max-time 3 "$API/proxies" | VPN_GROUP="$group" python3 -c "
+      total=$(api_curl -s --max-time 3 "$API/proxies" | VPN_GROUP="$group" python3 -c "
 import os, sys, json
 print(len(json.load(sys.stdin)['proxies'].get(os.environ['VPN_GROUP'], {}).get('all', [])))")
       die "序号 ${idx} 超出范围（共 ${total} 个节点）"
     fi
     name="$resolved"
   fi
-  code=$(curl -s -o /dev/null -w "%{http_code}" -X PUT --max-time 3 \
+  code=$(api_curl -s -o /dev/null -w "%{http_code}" -X PUT --max-time 3 \
     "$API/proxies/$(GROUP="$group" python3 -c "import os, urllib.parse; print(urllib.parse.quote(os.environ['GROUP']))")" \
     -d "$(NAME="$name" python3 -c "import os, json; print(json.dumps({'name': os.environ['NAME']}))")")
   if [ "$code" = "204" ]; then
@@ -373,7 +372,7 @@ cmd_upgrade() {
   sudo -n "$ROOT_HELPER" install-kernel "$tmp/mihomo" || die "安装失败（检查 ${ROOT_HELPER} 是否已包含 install-kernel 子命令）"
   local now
   now=$(kernel_ver)
-  if running; then
+  if api_up; then
     echo -n "重启内核… "
     cmd_off >/dev/null 2>&1; sleep 1; cmd_on >/dev/null 2>&1
     echo "完成"
@@ -400,28 +399,31 @@ cmd_uninstall() {
   echo "→ 需要管理员权限（可能提示输入密码）"
   sudo -v || die "无法获取管理员权限"
 
+  echo "→ 移除开机自启"
+  if sudo launchctl print system/com.vpn.mihomo >/dev/null 2>&1; then
+    sudo launchctl bootout system/com.vpn.mihomo || die "无法卸载 LaunchDaemon"
+  fi
+  sudo rm -f /Library/LaunchDaemons/com.vpn.mihomo.plist || die "无法删除自启配置"
+
   echo "→ 关闭 VPN（清系统代理 + 停内核）"
   if [ -x "$ROOT_HELPER" ]; then
-    "$ROOT_HELPER" stop >/dev/null 2>&1 || true
+    sudo "$ROOT_HELPER" stop || die "无法停止内核或清除系统代理"
   fi
-  pkill -f "^$MIHOMO -d $CONF_DIR" 2>/dev/null || true
-  pkill -f "^$MIHOMO " 2>/dev/null || true
-
-  echo "→ 移除开机自启"
-  launchctl bootout system/com.vpn.mihomo 2>/dev/null || true
-  rm -f /Library/LaunchDaemons/com.vpn.mihomo.plist
+  if sudo pgrep -f "^$MIHOMO " >/dev/null; then
+    die "内核仍在运行，请检查 vpn log 后重试卸载"
+  fi
 
   echo "→ 移除内核与 root 助手"
-  rm -f "$MIHOMO" "${MIHOMO}.bak" "$ROOT_HELPER" /etc/sudoers.d/vpn /tmp/com.vpn.mihomo.plist
+  sudo rm -f "$MIHOMO" "${MIHOMO}.bak" "$ROOT_HELPER" /etc/sudoers.d/vpn \
+    /tmp/com.vpn.mihomo.plist /tmp/vpn-boot.log || die "无法删除系统文件"
 
   echo "→ 移除配置目录 ${CONF_DIR}"
-  rm -rf "$CONF_DIR"
+  sudo rm -rf -- "$CONF_DIR" || die "无法删除配置目录"
 
   echo "→ 移除命令脚本"
   rm -f "$HOME/.local/bin/vpn" "$HOME/.local/bin/vpn-root" \
-        "$HOME/.local/bin/vpncfg" "$HOME/.local/bin/vpnping"
+        "$HOME/.local/bin/vpncfg" "$HOME/.local/bin/vpnping" || die "无法删除命令脚本"
 
-  rm -f /tmp/vpn-boot.log
   echo "✓ 已全部卸载（内核 / 自启 / sudoers / 配置 / 命令）"
 }
 

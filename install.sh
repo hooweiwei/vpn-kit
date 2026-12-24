@@ -11,7 +11,7 @@
 #   3. 安装 root 助手 /usr/local/bin/vpn-root + /etc/sudoers.d/vpn（免密）
 #   4. 安装内核到 /Library/PrivilegedHelperTools/mihomo
 #   5. 安装开机自启 LaunchDaemon（com.vpn.mihomo）
-#   6. 启动内核并打印 vpn status
+#   6. 启动并验证内核，再加载开机自启
 set -euo pipefail
 
 KIT="$(cd "$(dirname "$0")" && pwd)"
@@ -36,10 +36,13 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-echo "== vpn-kit 安装（用户: $USER_NAME，架构: $ARCH）=="
+echo "== vpn-kit 安装（用户: ${USER_NAME}，架构: ${ARCH}）=="
+
+# 临时安装文件在成功和失败时都会清理。
+TMP_INSTALL="$(mktemp -d /tmp/vpn-kit-install.XXXXXX)"
+trap 'rm -rf "$TMP_INSTALL"' EXIT
 
 # 1. 准备内核二进制
-TMP_KERNEL=""
 if [ -z "$KERNEL_SRC" ]; then
   case "$ARCH" in
     x86_64) MIHOMO_ARCH="amd64" ;;
@@ -63,16 +66,20 @@ for a in d.get('assets', []):
 ")"
   [ -n "$URL" ] || { echo "✗ 找不到当前架构的发布包" >&2; exit 1; }
   echo "→ 下载 mihomo $TAG ($MIHOMO_ARCH)…"
-  TMP_KERNEL="$(mktemp -d /tmp/vpn-kit-kernel.XXXXXX)"
-  curl -fsSL --max-time 180 -o "$TMP_KERNEL/mihomo.gz" "$URL"
-  gunzip -f "$TMP_KERNEL/mihomo.gz"
-  chmod 755 "$TMP_KERNEL/mihomo"
-  KERNEL_SRC="$TMP_KERNEL/mihomo"
+  curl -fsSL --max-time 180 -o "$TMP_INSTALL/mihomo.gz" "$URL"
+  gunzip -f "$TMP_INSTALL/mihomo.gz"
+  chmod 755 "$TMP_INSTALL/mihomo"
+  KERNEL_SRC="$TMP_INSTALL/mihomo"
 fi
 [ -f "$KERNEL_SRC" ] || { echo "✗ 内核文件不存在: $KERNEL_SRC" >&2; exit 1; }
 chmod 755 "$KERNEL_SRC" 2>/dev/null || true
 "$KERNEL_SRC" -v >/dev/null 2>&1 || { echo "✗ 不是可执行的 mihomo 内核: $KERNEL_SRC" >&2; exit 1; }
 echo "→ 内核: $("$KERNEL_SRC" -v | head -1)"
+
+# 提权后检查端口，允许本项目已启动的内核（重装时会安全重启）。
+echo "→ 检查代理端口（需要管理员权限）"
+sudo -v
+sudo /bin/bash "$KIT/bin/vpn-root" check-ports
 
 # 2. 安装命令脚本
 echo "→ 安装命令到 $BIN_DIR"
@@ -82,8 +89,10 @@ install -m 755 "$KIT/bin/vpn" "$KIT/bin/vpn-root" "$KIT/bin/vpncfg" "$KIT/bin/vp
 # 3. 配置目录（没有配置就放示例）
 echo "→ 准备配置目录 $CONF_DIR"
 mkdir -p "$CONF_DIR/logs"
+NEW_CONFIG=0
 if [ ! -f "$CONF_DIR/config.yaml" ]; then
   cp "$KIT/examples/config.yaml" "$CONF_DIR/config.yaml"
+  NEW_CONFIG=1
   echo "  已放置示例配置 config.yaml —— 请填入你自己的节点（proxies / proxy-groups / rules）"
 else
   echo "  已有配置，保持不变"
@@ -95,43 +104,46 @@ if ! grep -q 'HOME/.local/bin' "$HOME_DIR/.zshrc" 2>/dev/null; then
   echo "→ 已把 ~/.local/bin 加入 PATH（~/.zshrc）"
 fi
 
-# 5. 端口占用检查
-if lsof -nP -iTCP:7890 -sTCP:LISTEN >/dev/null 2>&1; then
-  echo "⚠ 端口 7890 已被占用："
-  lsof -nP -iTCP:7890 -sTCP:LISTEN | tail -n +2
-  echo "  请先退出/卸载其他代理软件（ClashX、Clash Verge 等）再重跑"
-  exit 1
-fi
-
-# 6. root 助手 + sudoers（需要一次管理员密码）
-echo "→ 安装 root 助手（需要输入一次管理员密码）"
+# 5. root 助手 + sudoers
+echo "→ 安装 root 助手"
 sudo install -o root -g wheel -m 755 "$BIN_DIR/vpn-root" "$ROOT_HELPER_DST"
 
-echo "→ 写入 sudoers（仅允许 $USER_NAME 免密调用 $ROOT_HELPER_DST）"
-printf '%s ALL=(root) NOPASSWD: %s\n' "$USER_NAME" "$ROOT_HELPER_DST" | sudo tee "$SUDOERS" >/dev/null
-sudo chmod 440 "$SUDOERS"
-sudo visudo -c -f "$SUDOERS" >/dev/null
+echo "→ 写入 sudoers（仅允许 ${USER_NAME} 免密调用 ${ROOT_HELPER_DST}）"
+printf '%s ALL=(root) NOPASSWD: %s\n' "$USER_NAME" "$ROOT_HELPER_DST" > "$TMP_INSTALL/sudoers"
+sudo visudo -c -f "$TMP_INSTALL/sudoers" >/dev/null
+sudo install -o root -g wheel -m 440 "$TMP_INSTALL/sudoers" "$SUDOERS"
 
-# 7. 内核
+# 6. 内核
 echo "→ 安装内核到 $KERNEL_DST"
 sudo mkdir -p "$(dirname "$KERNEL_DST")"
 sudo install -o root -g wheel -m 755 "$KERNEL_SRC" "$KERNEL_DST"
 
-# 8. 开机自启（VPN_HOME 指向当前用户配置目录）
-echo "→ 安装开机自启 LaunchDaemon"
-sed "s#__VPN_HOME__#$CONF_DIR#g" "$KIT/launchd/$LABEL.plist" > "/tmp/$LABEL.plist"
-sudo install -o root -g wheel -m 644 "/tmp/$LABEL.plist" "$PLIST_DST"
-sudo launchctl bootout "system/$LABEL" 2>/dev/null || true
-sleep 1
+# 7. 验证内核启动，再加载开机自启
+echo "→ 准备开机自启 LaunchDaemon"
+python3 - "$KIT/launchd/$LABEL.plist" "$TMP_INSTALL/$LABEL.plist" "$CONF_DIR" <<'PYEOF'
+import plistlib, sys
+source, destination, conf_dir = sys.argv[1:4]
+with open(source, "rb") as f:
+    plist = plistlib.load(f)
+plist["EnvironmentVariables"]["VPN_HOME"] = conf_dir
+with open(destination, "wb") as f:
+    plistlib.dump(plist, f)
+PYEOF
+if sudo launchctl print "system/$LABEL" >/dev/null 2>&1; then
+  sudo launchctl bootout "system/$LABEL"
+fi
+echo "→ 启动并验证内核…"
+sudo "$ROOT_HELPER_DST" start
+sudo install -o root -g wheel -m 644 "$TMP_INSTALL/$LABEL.plist" "$PLIST_DST"
 sudo launchctl bootstrap system "$PLIST_DST"
-
-# 9. 清理临时文件 + 验证
-[ -n "$TMP_KERNEL" ] && rm -rf "$TMP_KERNEL"
-echo "→ 等待内核启动…"
-sleep 3
-"$BIN_DIR/vpn" status || true
+sudo -n "$ROOT_HELPER_DST" status >/dev/null
+"$BIN_DIR/vpn" status
 
 echo
 echo "✓ 安装完成"
+if [ "$NEW_CONFIG" -eq 1 ]; then
+  echo "  示例配置未包含代理节点，当前按 MATCH,DIRECT 直连。"
+  echo "  导入订阅到 ~/.config/vpn/config.yaml 后，运行 vpn restart 加载。"
+fi
 echo "  日常命令: vpn on | off | status | node 28 | ping 香港 | check-update | upgrade"
 echo "  若提示 command not found: 先执行 source ~/.zshrc"
