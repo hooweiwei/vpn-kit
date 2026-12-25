@@ -15,7 +15,7 @@ $SelFile    = Join-Path $ConfDir ".selected-node"
 $LogFile    = Join-Path $ConfDir "logs\mihomo.log"
 $Api        = "http://127.0.0.1:9090"
 $ProxyHttp  = "http://127.0.0.1:7890"
-$GhLatest   = "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest"
+. (Join-Path $PSScriptRoot "vpn-assets.ps1")
 $RootTask   = "vpn-root"
 $AutoTask   = "vpn-autostart"
 
@@ -84,8 +84,17 @@ function Invoke-Root([string]$action, [string]$arg = "") {
   $payload = @{ action = $action; arg = $arg } | ConvertTo-Json -Compress
   [System.IO.File]::WriteAllText($cmdFile, $payload, (New-Object System.Text.UTF8Encoding($false)))
   & schtasks.exe /run /tn $RootTask 2>$null | Out-Null
-  $deadline = (Get-Date).AddSeconds(40)
+  if ($LASTEXITCODE -ne 0) { return @{ ok = $false; text = "无法运行计划任务 $RootTask" } }
+  $started = Get-Date
+  $deadline = $started.AddSeconds(40)
+  if ($action -eq "start") { $deadline = $started.AddSeconds(390) }
+  $nextNotice = 15
   while ((Get-Date) -lt $deadline) {
+    $elapsed = ((Get-Date) - $started).TotalSeconds
+    if ($action -eq "start" -and $elapsed -ge $nextNotice) {
+      Write-Host "仍在等待内核就绪（已等待 $([int]$elapsed) 秒）。日志: $LogFile"
+      $nextNotice += 30
+    }
     if (Test-Path $doneFile) {
       $ok = $false; $text = ""
       try {
@@ -132,6 +141,7 @@ function Apply-SavedNode {
 
 function Cmd-On {
   if (-not (Test-Path $Kernel)) { Die "找不到内核 ${Kernel}，请先运行 install.ps1" }
+  Initialize-VpnConfigGeo $Conf $ConfDir $Kernel
   $r = Invoke-Root "start" $Conf
   if (-not $r.ok) { Die ("启动失败: " + $r.text) }
   Start-Sleep -Milliseconds 500
@@ -203,7 +213,7 @@ function Cmd-Tun {
   if ($v -ne "on" -and $v -ne "off") { Write-Host "用法: vpn tun on|off"; exit 1 }
   if (-not (Test-Api)) { Die "内核未运行" }
   $enable = ($v -eq "on")
-  $body = @{ tun = @{ enable = $enable; stack = "system"; auto-route = $true; "auto-detect-interface" = $true; "dns-hijack" = @("any:53") } }
+  $body = @{ tun = @{ enable = $enable; stack = "system"; "auto-route" = $true; "auto-detect-interface" = $true; "dns-hijack" = @("any:53") } }
   if (-not (Invoke-ApiJson "Patch" "/configs" $body)) { Die "切换失败" }
   Set-YamlTun $Conf $v
   Start-Sleep -Seconds 1
@@ -228,6 +238,7 @@ function Cmd-Use {
   if (Test-Path $name) { $path = (Resolve-Path $name).Path }
   else { $path = Join-Path $ConfDir $name }
   if (-not (Test-Path $path)) { Die "找不到配置: $path" }
+  Initialize-VpnConfigGeo $path $ConfDir $Kernel
   [System.IO.File]::WriteAllText($ActiveFile, $path, (New-Object System.Text.UTF8Encoding($false)))
   $script:Conf = $path
   Write-Host ("✓ 生效配置 → " + $path)
@@ -243,6 +254,7 @@ function Cmd-Use {
 
 function Cmd-Reload {
   if (-not (Test-Api)) { Die "内核未运行" }
+  Initialize-VpnConfigGeo $Conf $ConfDir $Kernel
   if (-not (Invoke-ApiJson "Put" "/configs?force=true" @{ path = $Conf })) { Die "重载失败" }
   Write-Host ("✓ 已重载 " + $Conf)
   Apply-SavedNode
@@ -338,32 +350,11 @@ function Cmd-Log {
 
 # ---- 内核更新 ----
 
-function Fetch-Json([string]$url) {
-  try {
-    return Invoke-RestMethod -Uri $url -TimeoutSec 20 -Headers @{ "User-Agent" = "vpn-kit" }
-  } catch {
-    try { return Invoke-RestMethod -Uri $url -TimeoutSec 20 -Proxy $ProxyHttp -Headers @{ "User-Agent" = "vpn-kit" } }
-    catch { return $null }
-  }
-}
-
 function Get-KernelVer {
   if (-not (Test-Path $Kernel)) { return "" }
   $line = (& $Kernel -v 2>$null | Select-Object -First 1)
   if ($line -and $line -match 'v\d+\.\d+\.\d+') { return $Matches[0] }
   return ""
-}
-
-function Get-LatestKernel {
-  $rel = Fetch-Json $GhLatest
-  if (-not $rel) { return $null }
-  $tag = $rel.tag_name
-  $arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "amd64" }
-  $name = "mihomo-windows-$arch-$tag.zip"
-  foreach ($a in $rel.assets) {
-    if ($a.name -eq $name) { return @{ tag = $tag; url = $a.browser_download_url; size = $a.size } }
-  }
-  return $null
 }
 
 function Compare-Version([string]$a, [string]$b) {
@@ -381,8 +372,8 @@ function Compare-Version([string]$a, [string]$b) {
 function Cmd-CheckUpdate {
   $cur = Get-KernelVer
   if (-not $cur) { Die "读不到当前内核版本（$Kernel -v 失败）" }
-  $latest = Get-LatestKernel
-  if (-not $latest) { Die "查询 GitHub 失败（网络不通，可先 vpn on 再试）" }
+  $latest = Get-VpnRelease $ProxyHttp
+  if (-not $latest) { Die "查询内核发布信息失败（可设置 VPN_DOWNLOAD_MIRROR）" }
   if (Compare-Version $latest.tag $cur) {
     Write-Host ("当前内核: " + $cur)
     Write-Host ("最新版本: " + $latest.tag)
@@ -395,32 +386,23 @@ function Cmd-CheckUpdate {
 function Cmd-Upgrade {
   $cur = Get-KernelVer
   if (-not $cur) { Die "读不到当前内核版本" }
-  $latest = Get-LatestKernel
-  if (-not $latest) { Die "查询 GitHub 失败（网络不通，可先 vpn on 再试）" }
+  $latest = Get-VpnRelease $ProxyHttp
+  if (-not $latest) { Die "查询内核发布信息失败（可设置 VPN_DOWNLOAD_MIRROR）" }
   if (-not (Compare-Version $latest.tag $cur)) { Write-Host ("✓ 已是最新: ${cur}（无需更新）"); return }
   $mb = [math]::Round($latest.size / 1MB, 1)
   Write-Host ("准备更新: $cur → $($latest.tag)（约 $mb MB）")
   $tmp = Join-Path $env:TEMP ("vpn-upgrade-" + [guid]::NewGuid().ToString("N"))
   New-Item -ItemType Directory -Force -Path $tmp | Out-Null
-  $zip = Join-Path $tmp "mihomo.zip"
-  Write-Host -NoNewline "下载中… "
+  $wasRunning = Test-Running
   try {
-    Invoke-WebRequest -Uri $latest.url -OutFile $zip -TimeoutSec 180 -UseBasicParsing
-  } catch {
-    try { Invoke-WebRequest -Uri $latest.url -OutFile $zip -TimeoutSec 180 -UseBasicParsing -Proxy $ProxyHttp }
-    catch { Die "下载失败" }
+    $exe = Get-VpnKernel $latest $tmp $ProxyHttp
+    $r = Invoke-Root "install-kernel" $exe
+    if (-not $r.ok) { Die ("安装失败: " + $r.text) }
+  } finally {
+    Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
   }
-  Expand-Archive -Path $zip -DestinationPath $tmp -Force
-  $exe = Get-ChildItem -Path $tmp -Filter *.exe -Recurse | Select-Object -First 1
-  if (-not $exe) { Die "压缩包里找不到 exe" }
-  Write-Host "完成"
-  $r = Invoke-Root "install-kernel" $exe.FullName
-  if (-not $r.ok) { Die ("安装失败: " + $r.text) }
-  Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
-  if (Test-Running) {
+  if ($wasRunning) {
     Write-Host -NoNewline "重启内核… "
-    Cmd-Off | Out-Null
-    Start-Sleep -Seconds 1
     Cmd-On | Out-Null
     Write-Host "完成"
   }
@@ -505,7 +487,7 @@ function Cmd-Uninstall {
   Remove-Item $ConfDir -Recurse -Force -ErrorAction SilentlyContinue
   Write-Host "→ 移除命令脚本"
   $bin = Join-Path $env:USERPROFILE ".local\bin"
-  Remove-Item (Join-Path $bin "vpn.ps1"), (Join-Path $bin "vpn.cmd"), (Join-Path $bin "vpn-root.ps1") -Force -ErrorAction SilentlyContinue
+  Remove-Item (Join-Path $bin "vpn.ps1"), (Join-Path $bin "vpn.cmd"), (Join-Path $bin "vpn-root.ps1"), (Join-Path $bin "vpn-assets.ps1") -Force -ErrorAction SilentlyContinue
   Write-Host "✓ 已全部卸载（内核 / 计划任务 / 配置 / 命令）"
 }
 
@@ -570,7 +552,7 @@ switch ($Command.ToLower()) {
   "start"    { Cmd-On }
   "off"      { Cmd-Off }
   "stop"     { Cmd-Off }
-  "restart"  { Cmd-Off; Start-Sleep -Seconds 1; Cmd-On }
+  "restart"  { Cmd-On }
   "status"   { Cmd-Status }
   "st"       { Cmd-Status }
   "mode"     { Cmd-Mode }

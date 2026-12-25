@@ -14,7 +14,7 @@ powershell -ExecutionPolicy Bypass -File windows\install.ps1
 安装脚本会：
 
 1. 从 GitHub 下载最新 `mihomo-windows-<amd64|arm64>-<tag>.zip` 到 `%ProgramData%\vpn\mihomo.exe`
-2. 尝试下载 `wintun.dll`（TUN 模式需要；失败不影响系统代理模式）
+2. 校验并预置 GeoIP MMDB；尝试准备 `wintun.dll`（供 TUN 使用）
 3. 把 `vpn.ps1` / `vpn.cmd` 装到 `%USERPROFILE%\.local\bin`，`vpn-root.ps1` 装到 `%ProgramData%\vpn`
 4. 准备配置目录 `%USERPROFILE%\.config\vpn`（无配置时复制示例 `config.yaml`）
 5. 创建计划任务：
@@ -22,11 +22,13 @@ powershell -ExecutionPolicy Bypass -File windows\install.ps1
    - `vpn-autostart`：登录时自动启动内核并设置系统代理
 6. 启动内核并打印 `vpn status`
 
-无法访问 GitHub 时可用本地内核：
+离线安装时，把已解压的同架构内核、已校验 SHA-256 的 `geoip.metadb` 和仓库拷贝到目标设备。需要 TUN 时，准备对应架构的 [`wintun.dll`](https://www.wintun.net/)：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File windows\install.ps1 -KernelFile D:\mihomo.exe
+powershell -ExecutionPolicy Bypass -File windows\install.ps1 -KernelFile D:\mihomo.exe -GeoFile D:\geoip.metadb -WintunFile D:\wintun.dll
 ```
+
+如需镜像，在管理员 PowerShell 设置 `$env:VPN_DOWNLOAD_MIRROR`；也可用 `$env:VPN_GEO_URL` 指定完整的 GeoIP 镜像地址，用 `$env:VPN_GEO_SHA256` 校验数据库。默认路径为 `%USERPROFILE%\.config\vpn\geoip.metadb`。镜像格式、发布页和 SHA-256 文件见[主 README](../README.md#无-vpn-环境离线安装)。
 
 安装完重开一个终端窗口，就能直接敲 `vpn`：
 

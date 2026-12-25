@@ -19,10 +19,10 @@ bash install.sh
 
 需要用户输入一次管理员密码（写 sudoers、装 LaunchDaemon、装内核）。脚本可重复执行。
 
-如果机器无法访问 GitHub，让用户提供一份本地 mihomo 二进制，然后：
+如果目标设备无法下载，在能联网的设备准备仓库、对应架构的 mihomo 二进制和 `geoip.metadb`。按 [离线安装流程](README.md#无-vpn-环境离线安装) 校验并拷贝文件，然后执行：
 
 ```bash
-bash install.sh --kernel /path/to/mihomo
+bash install.sh --kernel /path/to/mihomo --geo /path/to/geoip.metadb
 ```
 
 ### Windows
@@ -31,12 +31,14 @@ bash install.sh --kernel /path/to/mihomo
 git clone https://github.com/hooweiwei/vpn-kit.git
 cd vpn-kit
 powershell -ExecutionPolicy Bypass -File windows\install.ps1
-# 无法访问 GitHub 时：
-powershell -ExecutionPolicy Bypass -File windows\install.ps1 -KernelFile D:\mihomo.exe
+# 离线安装（使用 TUN 时同时提供对应架构的 wintun.dll）
+powershell -ExecutionPolicy Bypass -File windows\install.ps1 -KernelFile D:\mihomo.exe -GeoFile D:\geoip.metadb -WintunFile D:\wintun.dll
 ```
 
 安装后重开终端窗口，命令与 macOS 完全一致（`vpn on|off|status|node|ping|...`）。
 Windows 实现要点：系统代理走注册表 + WinINet 刷新 + `netsh winhttp`；提权通过计划任务 `vpn-root`（最高权限）实现免 UAC；自启是计划任务 `vpn-autostart`（登录触发）；TUN 需要 `wintun.dll`（安装脚本会尝试下载）。
+
+两端都支持 `VPN_DOWNLOAD_MIRROR`（前缀后拼接完整原始 URL），使用同一镜像回退发布 API、发布包和 MMDB。也可通过 `VPN_GEO_URL` 指定优先的 GeoIP 源，通过 `VPN_GEO_SHA256` 固定其 SHA-256。
 
 ## 安装后检查清单
 
@@ -67,6 +69,7 @@ PATH：`install.sh` 会自动往 `~/.zshrc` 追加 `export PATH="$HOME/.local/bi
 | 端口 7890、7891 或 9090 被占用 | `sudo /usr/local/bin/vpn-root check-ports` 查看外部进程 PID，退出相应代理客户端后重试 |
 | `vpn status` 系统代理 No | `networksetup -listallnetworkservices` 看服务名，用 `VPN_SERVICE=... vpn on` |
 | 内核启动失败 | `vpn log`；检查 `~/.config/vpn/config.yaml` 语法（`/Library/PrivilegedHelperTools/mihomo -t -d ~/.config/vpn -f ~/.config/vpn/config.yaml`） |
+| GEOIP 规则启动失败 | 查看 `vpn log` 和安装器给出的 MMDB 路径。用与文件对应的 `geoip.metadb.sha256sum` 校验，按离线流程导入数据库。若 `geodata-mode: true`，检查 `GeoIP.dat`。 |
 | TUN 是 off | 必须由 `vpn on`（root）启动；确认 `vpn status` 里内核 user 是 root |
 | `vpn node` 说找不到节点选择组 | 配置里要有 `type: select` 的 proxy-group；或 `VPN_GROUP=组名` |
 | 重启后节点变了 | 配置加 `profile: {store-selected: true}`；方案也会用 `~/.config/vpn/.selected-node` 恢复 |

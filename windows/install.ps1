@@ -2,7 +2,7 @@
 #
 # 用法:
 #   powershell -ExecutionPolicy Bypass -File windows\install.ps1
-#   powershell -ExecutionPolicy Bypass -File windows\install.ps1 -KernelFile D:\mihomo.exe
+#   powershell -ExecutionPolicy Bypass -File windows\install.ps1 -KernelFile D:\mihomo.exe -GeoFile D:\geoip.metadb
 #
 # 做的事:
 #   1. 下载最新 mihomo（按架构 amd64/arm64）到 %ProgramData%\vpn\mihomo.exe
@@ -11,7 +11,11 @@
 #   4. 准备配置目录 %USERPROFILE%\.config\vpn（无配置时复制示例 config.yaml）
 #   5. 创建计划任务 vpn-root（按需、最高权限）与 vpn-autostart（登录自启、最高权限）
 #   6. 启动内核并打印 vpn status
-param([string]$KernelFile = "")
+param(
+  [string]$KernelFile = "",
+  [string]$GeoFile = "",
+  [string]$WintunFile = ""
+)
 
 $ErrorActionPreference = "Stop"
 
@@ -21,10 +25,16 @@ function Is-Admin {
   return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+if ($KernelFile) { $KernelFile = (Resolve-Path -LiteralPath $KernelFile).Path }
+if ($GeoFile) { $GeoFile = (Resolve-Path -LiteralPath $GeoFile).Path }
+if ($WintunFile) { $WintunFile = (Resolve-Path -LiteralPath $WintunFile).Path }
+
 if (-not (Is-Admin)) {
   Write-Host "→ 需要管理员权限，弹出 UAC 请确认…"
   $a = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"")
   if ($KernelFile) { $a += @("-KernelFile", "`"$KernelFile`"") }
+  if ($GeoFile) { $a += @("-GeoFile", "`"$GeoFile`"") }
+  if ($WintunFile) { $a += @("-WintunFile", "`"$WintunFile`"") }
   $p = Start-Process -FilePath "powershell.exe" -ArgumentList $a -Verb RunAs -Wait -PassThru
   exit $p.ExitCode
 }
@@ -36,63 +46,78 @@ $BinDir     = Join-Path $env:USERPROFILE ".local\bin"
 $KitWin     = $PSScriptRoot
 $RepoDir    = Split-Path -Parent $KitWin
 
-$archName = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "amd64" }
+. (Join-Path $KitWin "vpn-assets.ps1")
+$offline = $KernelFile -and $GeoFile
+$archName = Get-VpnWindowsArch
 Write-Host ("== vpn-kit 安装（用户: " + $env:USERNAME + "，架构: " + $archName + "）==")
 
-New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-
-# 1. 内核
-if ($KernelFile) {
-  if (-not (Test-Path $KernelFile)) { Write-Host ("✗ 内核文件不存在: " + $KernelFile); exit 1 }
-  Copy-Item $KernelFile $Kernel -Force
-  Write-Host ("→ 使用本地内核: " + $KernelFile)
-} else {
-  Write-Host "→ 查询最新 mihomo 版本…"
-  $rel = $null
-  try { $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest" -TimeoutSec 20 -Headers @{ "User-Agent" = "vpn-kit" } } catch { }
-  if (-not $rel) {
-    Write-Host "✗ 无法访问 GitHub（可先开启代理，或用 -KernelFile 指定本地 mihomo.exe）"
-    exit 1
+$tmp = Join-Path $env:TEMP ("vpn-install-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $tmp | Out-Null
+try {
+  # 先准备并校验内核和 GeoIP，再覆盖已安装的内核。
+  if ($KernelFile) {
+    $source = $KernelFile
+    Write-Host "→ 使用本地内核: $source"
+  } else {
+    Write-Host "→ 查询最新 mihomo 版本…"
+    $release = Get-VpnRelease
+    if (-not $release) { throw "无法查询内核发布信息，请设置 VPN_DOWNLOAD_MIRROR 或使用 -KernelFile。" }
+    $source = Get-VpnKernel $release $tmp
   }
-  $tag = $rel.tag_name
-  $assetName = "mihomo-windows-$archName-$tag.zip"
-  $url = $null
-  foreach ($a in $rel.assets) { if ($a.name -eq $assetName) { $url = $a.browser_download_url; break } }
-  if (-not $url) { Write-Host ("✗ 找不到发布包: " + $assetName); exit 1 }
-  Write-Host ("→ 下载 mihomo $tag ($archName)…")
-  $tmp = Join-Path $env:TEMP ("vpn-install-" + [guid]::NewGuid().ToString("N"))
-  New-Item -ItemType Directory -Force -Path $tmp | Out-Null
-  $zip = Join-Path $tmp "mihomo.zip"
-  Invoke-WebRequest -Uri $url -OutFile $zip -TimeoutSec 300 -UseBasicParsing
-  Expand-Archive -Path $zip -DestinationPath $tmp -Force
-  $exe = Get-ChildItem -Path $tmp -Filter *.exe -Recurse | Select-Object -First 1
-  if (-not $exe) { Write-Host "✗ 压缩包里找不到 exe"; exit 1 }
-  Copy-Item $exe.FullName $Kernel -Force
-  Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
-}
-Write-Host ("→ 内核: " + (& $Kernel -v 2>$null | Select-Object -First 1))
+  $version = & $source -v | Select-Object -First 1
+  if ($LASTEXITCODE -ne 0 -or -not $version) { throw "不是可执行的 mihomo 内核: $source" }
+  Write-Host "→ 内核: $version"
+  Initialize-VpnGeo $ConfDir $source $GeoFile
 
-# 2. wintun.dll（TUN 需要，失败不致命）
-$wintun = Join-Path $InstallDir "wintun.dll"
-if (-not (Test-Path $wintun)) {
-  try {
-    $w = Join-Path $env:TEMP ("wintun-" + [guid]::NewGuid().ToString("N") + ".zip")
-    Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile $w -TimeoutSec 60 -UseBasicParsing
-    $wd = Join-Path $env:TEMP ("wintun-" + [guid]::NewGuid().ToString("N"))
-    Expand-Archive -Path $w -DestinationPath $wd -Force
-    $dll = Get-ChildItem -Path $wd -Filter wintun.dll -Recurse | Where-Object { $_.FullName -like "*\$archName\*" } | Select-Object -First 1
-    if (-not $dll) { $dll = Get-ChildItem -Path $wd -Filter wintun.dll -Recurse | Select-Object -First 1 }
-    if ($dll) { Copy-Item $dll.FullName $wintun -Force; Write-Host "→ 已安装 wintun.dll（TUN 可用）" }
-    Remove-Item $w, $wd -Recurse -Force -ErrorAction SilentlyContinue
-  } catch {
-    Write-Host "⚠ 下载 wintun.dll 失败（不影响系统代理模式，TUN 可能不可用）"
+  New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+
+  $wintun = Join-Path $InstallDir "wintun.dll"
+  if ($WintunFile) {
+    if ($WintunFile -ne $wintun) { Copy-Item -LiteralPath $WintunFile -Destination $wintun -Force }
+  } elseif (-not (Test-Path -LiteralPath $wintun)) {
+    if ($offline) {
+      Write-Host "⚠ 离线安装缺少 wintun.dll；如需 TUN，请传入 -WintunFile。"
+    } else {
+      try {
+        $zip = Join-Path $tmp "wintun.zip"
+        $extract = Join-Path $tmp "wintun"
+        $validate = {
+          param($file)
+          Expand-Archive -LiteralPath $file -DestinationPath $extract -Force
+          return (Test-Path -LiteralPath (Join-Path $extract "wintun\bin\$archName\wintun.dll") -PathType Leaf)
+        }
+        if (-not (Save-VpnAsset "https://www.wintun.net/builds/wintun-0.14.1.zip" $zip 60 60 $validate)) {
+          throw "未取得 $archName 版 wintun.dll"
+        }
+        Copy-Item -LiteralPath (Join-Path $extract "wintun\bin\$archName\wintun.dll") -Destination $wintun -Force
+        Write-Host "→ 已安装 wintun.dll（TUN 可用）"
+      } catch {
+        Write-Host "⚠ 下载 wintun.dll 失败（系统代理模式可用，TUN 可能不可用）"
+      }
+    }
   }
+  if ($source -ne $Kernel) {
+    Get-CimInstance Win32_Process -Filter "Name='mihomo.exe'" |
+      Where-Object { $_.ExecutablePath -eq $Kernel } |
+      ForEach-Object {
+        $running = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue
+        if ($running) {
+          Stop-Process -InputObject $running -Force
+          [void]$running.WaitForExit(3000)
+        }
+      }
+    Install-VpnKernelFile $source $Kernel
+  }
+} finally {
+  Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 # 3. 脚本
 Write-Host ("→ 安装命令到 " + $BinDir)
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 Copy-Item (Join-Path $KitWin "vpn.ps1") (Join-Path $BinDir "vpn.ps1") -Force
+Copy-Item (Join-Path $KitWin "vpn-assets.ps1") (Join-Path $BinDir "vpn-assets.ps1") -Force
+Copy-Item (Join-Path $KitWin "vpn-assets.ps1") (Join-Path $InstallDir "vpn-assets.ps1") -Force
 Copy-Item (Join-Path $KitWin "vpn.cmd") (Join-Path $BinDir "vpn.cmd") -Force
 Copy-Item (Join-Path $KitWin "vpn-root.ps1") (Join-Path $InstallDir "vpn-root.ps1") -Force
 Copy-Item (Join-Path $KitWin "vpn-root.ps1") (Join-Path $BinDir "vpn-root.ps1") -Force
@@ -137,8 +162,10 @@ Register-ScheduledTask -TaskName "vpn-autostart" -Action $actionAuto -Trigger $t
 # 7. 启动并验证
 Write-Host "→ 启动内核…"
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $rootScript -Action start
-Start-Sleep -Seconds 1
-& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $BinDir "vpn.ps1") status
+if ($LASTEXITCODE -ne 0) { throw "内核启动失败。配置及日志位于 $ConfDir。" }
+if (-not $offline) {
+  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $BinDir "vpn.ps1") status
+}
 
 Write-Host ""
 Write-Host "✓ 安装完成"

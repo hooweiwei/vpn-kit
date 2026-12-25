@@ -38,6 +38,7 @@ vpn-kit/
 ├── bin/
 │   ├── vpn                        # 主命令：开关/状态/模式/TUN/节点/测速/配置/更新/卸载
 │   ├── vpn-root                   # root 助手：启停内核 + 设/清系统代理 + 安装内核
+│   ├── vpn-assets                 # 内核和 GeoIP 数据的下载及校验
 │   ├── vpncfg                     # 读写 YAML 里的 mode / tun
 │   └── vpnping                    # 节点测速（vpn ping / vpn best 调用）
 ├── launchd/
@@ -48,6 +49,7 @@ vpn-kit/
 │   ├── install.ps1                # 安装脚本（自动提权 + 下载内核 + 计划任务）
 │   ├── vpn.ps1                    # 主命令（同款命令）
 │   ├── vpn-root.ps1               # 提权助手（计划任务 vpn-root 调用）
+│   ├── vpn-assets.ps1             # 内核和 GeoIP 数据的下载及校验
 │   ├── vpn.cmd                    # 包装，让 vpn 可直接在 cmd/PowerShell 里用
 │   └── README.md
 ├── AGENT.md                       # 给 AI 编程助手的安装说明
@@ -55,6 +57,21 @@ vpn-kit/
 ```
 
 ## 安装
+
+### 让 Agent 帮你安装
+
+如果你用的是能在本机运行终端命令的编程助手（例如 Codex 或 Claude Code），复制下面整段发给它即可。
+
+```text
+请在这台电脑上帮我安装 vpn-kit（https://github.com/hooweiwei/vpn-kit）。我不熟悉命令行，请直接执行安装并验证结果。
+
+1. 先检查系统和 CPU 架构。有本地 vpn-kit 仓库就使用它，否则从上面的地址下载。阅读仓库里的 README.md 和 AGENT.md，再运行适合本机的安装脚本。请保留我已有的 VPN 配置。
+2. 如果 GitHub 下载失败，请按文档尝试可用的可信镜像。如果仍然失败，请告诉我要准备哪种架构的内核和哪些离线文件，等我提供本地路径后继续安装。
+3. 需要管理员权限时，请告诉我何时在本机终端输入密码或确认 Windows 的 UAC 提示。请勿在聊天中索要管理员密码或订阅凭证。
+4. 安装后运行 vpn status，确认内核和系统代理状态，并告诉我怎么开关 VPN。如果当前使用的是示例配置，请告诉我把自己的订阅配置放在哪里，以及如何加载它。
+```
+
+### 手动安装（macOS）
 
 要求：macOS（Intel 或 Apple Silicon）、已装 Xcode Command Line Tools（自带 `python3`、`curl`、`networksetup`）。
 
@@ -68,7 +85,7 @@ bash install.sh
 
 1. 从 [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo/releases) 下载最新内核（可用 `--kernel <本地二进制>` 跳过下载）
 2. 把 `vpn` / `vpn-root` / `vpncfg` / `vpnping` 装到 `~/.local/bin`
-3. 准备 `~/.config/vpn/`（没有配置时放示例 `config.yaml`）
+3. 在 `~/.config/vpn/` 准备并校验 MMDB 格式的 GeoIP 数据（默认 `geoip.metadb`），没有配置时放示例 `config.yaml`
 4. 装 root 助手 `/usr/local/bin/vpn-root` 与 `/etc/sudoers.d/vpn`（仅允许当前用户免密调用这一个命令）
 5. 装内核到 `/Library/PrivilegedHelperTools/mihomo`（root:wheel 755）
 6. 验证内核与三个端口就绪，再加载开机自启 LaunchDaemon `/Library/LaunchDaemons/com.vpn.mihomo.plist`
@@ -76,6 +93,34 @@ bash install.sh
 过程中需要管理员权限。安装会检查 TCP 7890、7891 和 9090，若被占用，请先退出 ClashX、Clash Verge 等程序后重试。
 
 首次安装会启动示例配置，其中没有代理节点，所有流量按 `MATCH,DIRECT` 直连。导入自己的订阅后执行 `vpn restart`。
+
+### 无 VPN 环境离线安装
+
+在能联网的设备上准备 vpn-kit 仓库、目标系统架构对应的 [mihomo 发布包](https://github.com/MetaCubeX/mihomo/releases)和 [`geoip.metadb`](https://github.com/MetaCubeX/meta-rules-dat/releases/tag/latest)。核对发布页上的 SHA-256 后，解压出内核二进制并把文件拷贝到目标设备。GeoIP 也可从 [jsDelivr 镜像](https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.metadb) 下载。镜像与官方发布可能处在不同版本，请用对应版本的 `geoip.metadb.sha256sum` 核对。macOS 可用 `shasum -a 256 geoip.metadb`，Windows 可用 `Get-FileHash .\geoip.metadb -Algorithm SHA256`。
+
+macOS：
+
+```bash
+bash install.sh --kernel /path/to/mihomo --geo /path/to/geoip.metadb
+```
+
+Windows（需要 TUN 时一并准备对应架构的 `wintun.dll`）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File windows\install.ps1 -KernelFile D:\mihomo.exe -GeoFile D:\geoip.metadb -WintunFile D:\wintun.dll
+```
+
+同时提供内核和 GeoIP 后，安装器使用本地文件并在本机验证启动。若已有配置依赖 `GeoIP.dat`、`GeoSite.dat`、ASN 数据或远程规则/节点集，离线前也要准备这些依赖。已有 `country.mmdb`、`geoip.db` 等兼容名称时，安装器按 mihomo 的选择顺序使用相应路径。
+
+### 使用下载镜像
+
+内核发布 API、发布包和 GeoIP 下载都支持 `VPN_DOWNLOAD_MIRROR`。它接收支持在前缀后拼接**完整原始 URL** 的可信镜像。例如前缀为 `https://mirror.example` 时，GitHub API 请求的回退地址是 `https://mirror.example/https://api.github.com/repos/MetaCubeX/mihomo/releases/latest`。源站超时、下载中断或校验失败时才回退。GeoIP 另有内置 jsDelivr 镜像，也可用 `VPN_GEO_URL` 指定优先使用的完整下载地址。
+
+```bash
+VPN_DOWNLOAD_MIRROR=https://mirror.example bash install.sh
+```
+
+Windows 请在运行安装器的同一个管理员 PowerShell 窗口里设置 `$env:VPN_DOWNLOAD_MIRROR = 'https://mirror.example'`。如果已有 HTTP 代理，两端下载器也可使用 `HTTPS_PROXY`。
 
 ## Windows 安装
 
@@ -168,12 +213,15 @@ vpn restart       # 或重启内核
 | `VPN_CONFIG` | 指定生效配置文件路径 |
 | `VPN_GROUP` | 指定节点选择组名（默认自动探测节点最多的 Selector 组） |
 | `VPN_SERVICE` | 指定系统网络服务名（默认自动探测默认路由所在网卡） |
+| `VPN_DOWNLOAD_MIRROR` | 失败后回退的可信镜像 URL 前缀，同时用于发布 API、内核包和 GeoIP |
+| `VPN_GEO_URL` | 优先使用的 GeoIP MMDB 完整下载地址 |
+| `VPN_GEO_SHA256` | 可选的 64 位十六进制 SHA-256，校验准备或复用的 GeoIP MMDB |
 
 ## 工作原理
 
 - `vpn on` → `sudo -n /usr/local/bin/vpn-root start [配置]`
   - 用 `python3` 的 `start_new_session=True` 让内核脱离终端在后台运行（macOS 没有 `setsid`）
-  - 等待最多 60 秒，确认新内核监听 7890、7891、9090 且控制接口可用。启动失败时会结束本次启动的内核
+  - 通常等待最多 60 秒。检测到内核正在下载 Geo 数据时，等待上限延长到 6 分钟，并定期提示进度。确认新内核监听 7890、7891、9090 且控制接口可用后，再设置系统代理
   - `networksetup` 设置 HTTP/HTTPS/SOCKS 系统代理与 bypass 列表
 - `vpn off` → 清系统代理，先 `SIGTERM` 等内核最多约 3 秒优雅退出（落盘 `cache.db` 保留节点选择），再强杀
 - 状态与切换走 mihomo 的 REST API（`/proxies`、`/configs`、`/group/.../delay`）
@@ -186,13 +234,13 @@ vpn uninstall        # 列出将删除的内容，输入 yes 确认
 vpn uninstall -y     # 跳过确认
 ```
 
-会删除：内核（含 `.bak`）、LaunchDaemon、`/usr/local/bin/vpn-root`、`/etc/sudoers.d/vpn`、`~/.config/vpn`、`~/.local/bin/{vpn,vpn-root,vpncfg,vpnping}`。
+会删除：内核（含 `.bak`）、LaunchDaemon、`/usr/local/bin/vpn-root`、`/etc/sudoers.d/vpn`、`~/.config/vpn`、`~/.local/bin/{vpn,vpn-root,vpncfg,vpnping,vpn-assets}`。
 
 ## 常见问题
 
 **端口 7890、7891 或 9090 被占用？** 先退出占用端口的代理软件（ClashX、Clash Verge、FlClash 等），然后重试。
 
-**首次启动提示下载 Geo 数据？** 内核首次读取含 Geo 规则的配置时可能需要下载对应数据库。如果 60 秒内未就绪，用 `vpn log` 查看下载错误，确认网络可访问 Geo 数据源后重试。
+**GEOIP 规则启动失败？** `vpn on`、`vpn use` 和 `vpn reload` 会在加载常见 MMDB 型 GEOIP 规则前检查数据库。下载在临时目录完成，经大小、格式和 mihomo 试读校验后原子替换。若所有下载源不可用，按报错路径提供经过 SHA-256 校验的 MMDB，或按离线流程重装。若配置使用 `geodata-mode: true`，请查看 `vpn log` 并检查对应的 `GeoIP.dat`。
 
 **系统代理没设上？** 一般是网络服务名没匹配到，`VPN_SERVICE="以太网" vpn on` 显式指定（`networksetup -listallnetworkservices` 可看列表）。
 

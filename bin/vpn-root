@@ -133,20 +133,39 @@ stop_kernels() {
   return 1
 }
 
+geo_startup_hint() {
+  echo "Geo 数据下载失败时，可先准备 $CONF_DIR/geoip.metadb 后重试。" >&2
+  echo "MMDB 镜像: https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.metadb" >&2
+  echo "请与对应发布页的 geoip.metadb.sha256sum 核对: https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb.sha256sum" >&2
+}
+
 wait_ready() {
-  local pid="$1" log_offset="$2" deadline=$((SECONDS + 60)) notified=0
-  while [ "$SECONDS" -lt "$deadline" ]; do
-    is_kernel "$pid" || { echo "内核已提前退出，查看 $LOG" >&2; return 1; }
+  local pid="$1" log_offset="$2" started="$SECONDS" timeout=60 next_notice=0 elapsed
+  while :; do
+    if ! is_kernel "$pid"; then
+      echo "内核已提前退出，查看 $LOG" >&2
+      if tail -c "+$log_offset" "$LOG" | grep -Ei 'mmdb|geoip|geosite|asn[.]mmdb' >/dev/null; then
+        geo_startup_hint
+      fi
+      return 1
+    fi
     ready "$pid" && return 0
-    if [ "$notified" -eq 0 ] &&
-       tail -c "+$log_offset" "$LOG" | grep -Ei 'start download|downloading.*(geo|mmdb)' >/dev/null; then
-      echo "内核正在下载 Geo 数据，首次启动可能需要等待（总计最多 60 秒）。" >&2
-      notified=1
+    elapsed=$((SECONDS - started))
+    if [ "$timeout" -eq 60 ] &&
+       tail -c "+$log_offset" "$LOG" | grep -Ei '(MMDB|GeoIP[.]dat|GeoSite[.]dat|ASN).* (start download|remove and download)|downloading.*(geo|mmdb|asn)' >/dev/null; then
+      timeout=360
+    fi
+    if [ "$timeout" -eq 360 ] && [ "$elapsed" -ge "$next_notice" ]; then
+      echo "内核正在准备 Geo 数据，已等待 ${elapsed} 秒（最多 ${timeout} 秒）。日志: $LOG" >&2
+      next_notice=$((elapsed + 30))
+    fi
+    if [ "$elapsed" -ge "$timeout" ]; then
+      echo "等待内核就绪超时（${timeout} 秒）；请检查端口配置和 $LOG" >&2
+      [ "$timeout" -eq 60 ] || geo_startup_hint
+      return 1
     fi
     sleep 0.25
   done
-  echo "等待内核就绪超时（60 秒）；请检查端口配置和 $LOG" >&2
-  return 1
 }
 
 # 让启动、自启和停止依次执行，避免同时操作同一个内核和系统代理。
@@ -219,7 +238,7 @@ PYEOF
     chmod 755 "$NEW" 2>/dev/null
     "$NEW" -v >/dev/null 2>&1 || { echo "不是可执行的内核文件: $NEW" >&2; exit 1; }
     if [ -f "$MIHOMO" ]; then cp -p "$MIHOMO" "$MIHOMO.bak" 2>/dev/null; fi
-    install -o root -g wheel -m 755 "$NEW" "$MIHOMO" || { echo "安装失败" >&2; exit 1; }
+    install -S -o root -g wheel -m 755 "$NEW" "$MIHOMO" || { echo "安装失败" >&2; exit 1; }
     echo "installed $("$MIHOMO" -v 2>/dev/null | head -1 | awk '{print $3}')"
     ;;
   *) echo "usage: vpn-root start [conf] | stop | status | check-ports | proxy-on | proxy-off | install-kernel <bin>" >&2; exit 1 ;;

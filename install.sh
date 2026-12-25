@@ -2,8 +2,8 @@
 # vpn-kit 安装脚本（macOS，Intel / Apple Silicon 均可）
 #
 # 用法:
-#   bash install.sh                # 自动下载最新 mihomo 内核
-#   bash install.sh --kernel <路径> # 使用本地已有的 mihomo 二进制
+#   bash install.sh                # 自动准备 mihomo 内核和 GeoIP 数据
+#   bash install.sh --kernel <路径> --geo <路径> # 使用本地内核和 geoip.metadb
 #
 # 做的事:
 #   1. 安装命令到 ~/.local/bin（vpn / vpn-root / vpncfg / vpnping）
@@ -27,14 +27,29 @@ KERNEL_DST="/Library/PrivilegedHelperTools/mihomo"
 ROOT_HELPER_DST="/usr/local/bin/vpn-root"
 SUDOERS="/etc/sudoers.d/vpn"
 
+. "$KIT/bin/vpn-assets"
 KERNEL_SRC="${KERNEL_FILE:-}"
+GEO_SRC=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --kernel) KERNEL_SRC="${2:-}"; shift 2 ;;
+    --kernel|--geo)
+      if [ -z "${2:-}" ] || [[ "$2" == --* ]]; then
+        echo "✗ $1 需要文件路径" >&2
+        exit 1
+      fi
+      case "$1" in
+        --kernel) KERNEL_SRC="$2" ;;
+        --geo) GEO_SRC="$2" ;;
+      esac
+      shift 2
+      ;;
     -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
     *) echo "未知参数: $1" >&2; exit 1 ;;
   esac
 done
+
+OFFLINE=0
+if [ -n "$KERNEL_SRC" ] && [ -n "$GEO_SRC" ]; then OFFLINE=1; fi
 
 echo "== vpn-kit 安装（用户: ${USER_NAME}，架构: ${ARCH}）=="
 
@@ -50,31 +65,30 @@ if [ -z "$KERNEL_SRC" ]; then
     *) echo "✗ 不支持的架构: $ARCH" >&2; exit 1 ;;
   esac
   echo "→ 查询最新 mihomo 版本…"
-  API_JSON="$(curl -fsSL --max-time 20 https://api.github.com/repos/MetaCubeX/mihomo/releases/latest || true)"
-  if [ -z "$API_JSON" ]; then
-    echo "✗ 无法访问 GitHub（可先开启代理，或用 --kernel 指定本地内核文件）" >&2
+  info=$(vpn_latest_kernel "$MIHOMO_ARCH" '') || {
+    echo "✗ 无法查询内核发布信息，请设置 VPN_DOWNLOAD_MIRROR 或使用 --kernel。" >&2
     exit 1
-  fi
-  TAG="$(printf '%s' "$API_JSON" | python3 -c "import sys,json;print(json.load(sys.stdin)['tag_name'])")"
-  URL="$(printf '%s' "$API_JSON" | MIHOMO_ARCH="$MIHOMO_ARCH" python3 -c "
-import os, json, sys
-d = json.load(sys.stdin); tag = d['tag_name']
-name = f'mihomo-darwin-{os.environ[\"MIHOMO_ARCH\"]}-{tag}.gz'
-for a in d.get('assets', []):
-    if a['name'] == name:
-        print(a['browser_download_url']); break
-")"
-  [ -n "$URL" ] || { echo "✗ 找不到当前架构的发布包" >&2; exit 1; }
+  }
+  read -r TAG URL SIZE DIGEST <<< "$info"
   echo "→ 下载 mihomo $TAG ($MIHOMO_ARCH)…"
-  curl -fsSL --max-time 180 -o "$TMP_INSTALL/mihomo.gz" "$URL"
+  vpn_fetch "$URL" "$TMP_INSTALL/mihomo.gz" 180 180 '' vpn_check_kernel_archive "$SIZE" "$DIGEST" || {
+    echo "✗ 内核下载失败，请设置 VPN_DOWNLOAD_MIRROR 或使用 --kernel。" >&2
+    exit 1
+  }
   gunzip -f "$TMP_INSTALL/mihomo.gz"
   chmod 755 "$TMP_INSTALL/mihomo"
   KERNEL_SRC="$TMP_INSTALL/mihomo"
 fi
 [ -f "$KERNEL_SRC" ] || { echo "✗ 内核文件不存在: $KERNEL_SRC" >&2; exit 1; }
-chmod 755 "$KERNEL_SRC" 2>/dev/null || true
+# 在临时目录校验本地文件，避免修改用户提供的文件权限。
+if [ "$KERNEL_SRC" != "$TMP_INSTALL/mihomo" ]; then
+  install -m 755 -- "$KERNEL_SRC" "$TMP_INSTALL/mihomo"
+  KERNEL_SRC="$TMP_INSTALL/mihomo"
+fi
 "$KERNEL_SRC" -v >/dev/null 2>&1 || { echo "✗ 不是可执行的 mihomo 内核: $KERNEL_SRC" >&2; exit 1; }
 echo "→ 内核: $("$KERNEL_SRC" -v | head -1)"
+
+vpn_prepare_geo "$CONF_DIR" "$KERNEL_SRC" "$GEO_SRC"
 
 # 提权后检查端口，允许本项目已启动的内核（重装时会安全重启）。
 echo "→ 检查代理端口（需要管理员权限）"
@@ -85,6 +99,7 @@ sudo /bin/bash "$KIT/bin/vpn-root" check-ports
 echo "→ 安装命令到 $BIN_DIR"
 mkdir -p "$BIN_DIR"
 install -m 755 "$KIT/bin/vpn" "$KIT/bin/vpn-root" "$KIT/bin/vpncfg" "$KIT/bin/vpnping" "$BIN_DIR/"
+install -m 644 "$KIT/bin/vpn-assets" "$BIN_DIR/"
 
 # 3. 配置目录（没有配置就放示例）
 echo "→ 准备配置目录 $CONF_DIR"
@@ -116,7 +131,7 @@ sudo install -o root -g wheel -m 440 "$TMP_INSTALL/sudoers" "$SUDOERS"
 # 6. 内核
 echo "→ 安装内核到 $KERNEL_DST"
 sudo mkdir -p "$(dirname "$KERNEL_DST")"
-sudo install -o root -g wheel -m 755 "$KERNEL_SRC" "$KERNEL_DST"
+sudo install -S -o root -g wheel -m 755 "$KERNEL_SRC" "$KERNEL_DST"
 
 # 7. 验证内核启动，再加载开机自启
 echo "→ 准备开机自启 LaunchDaemon"
@@ -137,7 +152,7 @@ sudo "$ROOT_HELPER_DST" start
 sudo install -o root -g wheel -m 644 "$TMP_INSTALL/$LABEL.plist" "$PLIST_DST"
 sudo launchctl bootstrap system "$PLIST_DST"
 sudo -n "$ROOT_HELPER_DST" status >/dev/null
-"$BIN_DIR/vpn" status
+if [ "$OFFLINE" -eq 0 ]; then "$BIN_DIR/vpn" status; fi
 
 echo
 echo "✓ 安装完成"

@@ -50,22 +50,52 @@ function Clear-SystemProxy {
 }
 
 function Stop-Kernel {
-  Get-CimInstance Win32_Process -Filter "Name='mihomo.exe'" -ErrorAction SilentlyContinue | ForEach-Object {
-    Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
-  }
-  Start-Sleep -Milliseconds 300
+  Get-CimInstance Win32_Process -Filter "Name='mihomo.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.ExecutablePath -eq $Kernel } |
+    ForEach-Object {
+      $running = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue
+      if ($running) {
+        Stop-Process -InputObject $running -Force -ErrorAction SilentlyContinue
+        [void]$running.WaitForExit(3000)
+      }
+    }
 }
 
-function Wait-Api([int]$seconds = 10) {
-  $deadline = (Get-Date).AddSeconds($seconds)
-  while ((Get-Date) -lt $deadline) {
-    try {
-      Invoke-RestMethod -Uri "http://127.0.0.1:9090/version" -TimeoutSec 1 | Out-Null
-      return $true
-    } catch { }
-    Start-Sleep -Milliseconds 250
+function Wait-Kernel($process, [string]$out, [string]$err) {
+  $watch = [Diagnostics.Stopwatch]::StartNew()
+  $timeout = 60
+  $nextNotice = 0
+  $geoLogs = "MMDB|GeoIP[.]dat|GeoSite[.]dat|ASN"
+  try {
+    while ($true) {
+      $process.Refresh()
+      if ($process.HasExited) { throw "内核提前退出。" }
+      try {
+        Invoke-RestMethod -Uri "http://127.0.0.1:9090/version" -TimeoutSec 1 | Out-Null
+        return
+      } catch { }
+      $elapsed = [int]$watch.Elapsed.TotalSeconds
+      if ($timeout -eq 60 -and (Select-String -LiteralPath $out, $err -Pattern "($geoLogs).* (start download|remove and download)|downloading.*(geo|mmdb|asn)" -Quiet -ErrorAction SilentlyContinue)) {
+        $timeout = 360
+      }
+      if ($timeout -eq 360 -and $elapsed -ge $nextNotice) {
+        Write-Host "内核正在准备 Geo 数据，已等待 $elapsed 秒（最多 $timeout 秒）。日志: $out"
+        $nextNotice = $elapsed + 30
+      }
+      if ($elapsed -ge $timeout) { throw "等待内核就绪超时（$timeout 秒）。" }
+      Start-Sleep -Milliseconds 250
+    }
+  } catch {
+    $failure = $_.Exception.Message
+    if (-not $process.HasExited) {
+      Stop-Process -InputObject $process -Force -ErrorAction SilentlyContinue
+    }
+    $failure += " 查看 $out 和 $err。"
+    if (Select-String -LiteralPath $out, $err -Pattern $geoLogs -Quiet -ErrorAction SilentlyContinue) {
+      $failure += " 请准备 $(Join-Path $ConfDir 'geoip.metadb')。镜像: https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.metadb 。请与对应发布页的 geoip.metadb.sha256sum 核对: https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb.sha256sum"
+    }
+    throw $failure
   }
-  return $false
 }
 
 function Start-Kernel([string]$conf) {
@@ -80,13 +110,14 @@ function Start-Kernel([string]$conf) {
   New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
   $out = Join-Path $LogDir "mihomo.log"
   $err = Join-Path $LogDir "mihomo.err.log"
-  Start-Process -FilePath $Kernel -ArgumentList @("-d", $ConfDir, "-f", $conf) `
-    -WindowStyle Hidden -RedirectStandardOutput $out -RedirectStandardError $err | Out-Null
-  if (-not (Wait-Api 10)) { throw "内核启动失败，看日志 $out" }
+  $process = Start-Process -FilePath $Kernel -ArgumentList @("-d", "`"$ConfDir`"", "-f", "`"$conf`"") `
+    -WindowStyle Hidden -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
+  Wait-Kernel $process $out $err
   Set-SystemProxy
 }
 
 # ---- 主流程 ----
+$fromTask = -not $Action
 try {
   New-Item -ItemType Directory -Force -Path $ConfDir | Out-Null
 
@@ -102,7 +133,7 @@ try {
   switch ($Action) {
     "start" {
       Start-Kernel $Arg
-      Write-Result $true "started"
+      if ($fromTask) { Write-Result $true "started" }
     }
     "stop" {
       Clear-SystemProxy
@@ -111,9 +142,12 @@ try {
     }
     "install-kernel" {
       if (-not $Arg -or -not (Test-Path $Arg)) { throw "找不到新内核文件: $Arg" }
-      if (Test-Path $Kernel) { Copy-Item $Kernel "$Kernel.bak" -Force }
-      Copy-Item $Arg $Kernel -Force
-      $ver = (& $Kernel -v 2>$null | Select-Object -First 1)
+      $ver = (& $Arg -v 2>$null | Select-Object -First 1)
+      if ($LASTEXITCODE -ne 0 -or -not $ver) { throw "不是可执行的内核文件: $Arg" }
+      if (Test-Path $Kernel) { Copy-Item -LiteralPath $Kernel -Destination "$Kernel.bak" -Force }
+      Stop-Kernel
+      . (Join-Path $InstallDir "vpn-assets.ps1")
+      Install-VpnKernelFile $Arg $Kernel
       Write-Result $true ("installed " + $ver)
     }
     default {
@@ -121,6 +155,10 @@ try {
     }
   }
 } catch {
-  try { Write-Result $false $_.Exception.Message } catch { }
+  if ($fromTask) {
+    try { Write-Result $false $_.Exception.Message } catch { }
+  } else {
+    Write-Host $_.Exception.Message
+  }
   exit 1
 }

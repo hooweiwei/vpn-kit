@@ -1,0 +1,173 @@
+# 由 install.sh 和 vpn 加载。下载及校验均在临时目录完成。
+VPN_MIHOMO_API=https://api.github.com/repos/MetaCubeX/mihomo/releases/latest
+VPN_GEO_OFFICIAL=https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb
+VPN_GEO_CDN=https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.metadb
+
+# vpn_fetch URL 文件 直连秒数 回退秒数 本机代理 校验函数 [参数...]
+vpn_fetch() {
+  local url="$1" dest="$2" direct="$3" mirror_timeout="$4" proxy="$5" verify="$6"
+  shift 6
+  vpn_fetch_one "$url" "$dest" "$direct" '' "$verify" "$@" && return 0
+  if [ -n "${VPN_DOWNLOAD_MIRROR:-}" ]; then
+    vpn_fetch_one "${VPN_DOWNLOAD_MIRROR%/}/$url" "$dest" "$mirror_timeout" '' "$verify" "$@" && return 0
+  fi
+  [ -n "$proxy" ] && vpn_fetch_one "$url" "$dest" "$mirror_timeout" "$proxy" "$verify" "$@"
+}
+
+vpn_fetch_one() {
+  local url="$1" dest="$2" timeout="$3" proxy="$4" verify="$5"
+  shift 5
+  local options=(--connect-timeout 10)
+  [ -z "$proxy" ] || options+=(-x "$proxy")
+  echo "→ 下载 $url" >&2
+  if curl -fL --progress-bar --max-time "$timeout" \
+    --speed-limit 65536 --speed-time 12 "${options[@]}" -o "$dest" "$url" &&
+    "$verify" "$dest" "$@"; then
+    return 0
+  fi
+  echo "下载或校验失败: $url" >&2
+  rm -f -- "$dest"
+  return 1
+}
+
+vpn_latest_kernel() (
+  local arch="$1" proxy="$2" tmp
+  tmp=$(mktemp -d) || return 1
+  trap 'rm -rf -- "$tmp"' EXIT
+  vpn_fetch "$VPN_MIHOMO_API" "$tmp/release.json" 20 20 "$proxy" vpn_release_info "$arch"
+)
+
+vpn_release_info() {
+  python3 - "$1" "$2" <<'PY'
+import json
+import re
+import sys
+
+try:
+    with open(sys.argv[1]) as source:
+        release = json.load(source)
+    tag = release["tag_name"]
+    name = f"mihomo-darwin-{sys.argv[2]}-{tag}.gz"
+    asset = next(asset for asset in release["assets"] if asset["name"] == name)
+    digest = asset.get("digest") or "-"
+    assert re.fullmatch(r"v[0-9][\w.-]*", tag)
+    assert re.fullmatch(r"https://[^\s]+", asset["browser_download_url"])
+    assert isinstance(asset["size"], int) and asset["size"] > 0
+    assert digest == "-" or re.fullmatch(r"sha256:[a-fA-F0-9]{64}", digest)
+    print(tag, asset["browser_download_url"], asset["size"], digest.split(":")[-1])
+except (ValueError, KeyError, StopIteration, TypeError, AssertionError):
+    sys.exit(1)
+PY
+}
+
+vpn_check_hash() {
+  [ -z "$2" ] || [ "$2" = - ] || \
+    [ "$(shasum -a 256 < "$1" | awk '{print $1}')" = "$(printf '%s' "$2" | tr 'A-F' 'a-f')" ]
+}
+
+vpn_check_kernel_archive() {
+  [ "$(wc -c < "$1" | tr -d '[:space:]')" = "$2" ] &&
+    vpn_check_hash "$1" "$3" && gzip -t "$1"
+}
+
+vpn_check_mmdb() {
+  # MaxMind DB 的元数据位于文件末尾（最大 128 KiB）。先筛掉截断文件和 HTML。
+  python3 - "$1" <<'PY' || return 1
+import os
+import sys
+
+try:
+    with open(sys.argv[1], "rb") as source:
+        size = source.seek(0, os.SEEK_END)
+        source.seek(max(0, size - 128 * 1024))
+        metadata = source.read().rpartition(b"\xab\xcd\xefMaxMind.com")
+        if size >= 65536 and metadata[1] and all(
+            key in metadata[2] for key in (b"database_type", b"node_count", b"record_size")
+        ):
+            sys.exit(0)
+except OSError:
+    pass
+sys.exit(1)
+PY
+  vpn_check_hash "$1" "${VPN_GEO_SHA256:-}"
+}
+
+vpn_check_geo_candidate() {
+  local candidate="$1" kernel="$2" dir
+  dir="$(dirname "$candidate")"
+  vpn_check_mmdb "$candidate" &&
+    "$kernel" -t -d "$dir" -f "$dir/config.yaml" >"$dir/check.log" 2>&1 &&
+    vpn_check_mmdb "$candidate"
+}
+
+vpn_mmdb_path() {
+  # mihomo 按文件名排序后选择第一个兼容名称。
+  local conf_dir="$1"
+  python3 - "$conf_dir" <<'PY'
+import os
+import sys
+
+with os.scandir(sys.argv[1]) as entries:
+    names = sorted(entry.name for entry in entries if not entry.is_dir(follow_symlinks=False)
+                   and entry.name.lower() in ("country.mmdb", "geoip.db", "geoip.metadb"))
+print(os.path.join(sys.argv[1], names[0] if names else "geoip.metadb"))
+PY
+}
+
+vpn_geo_hint() {
+  echo "请准备 $1，镜像: $VPN_GEO_CDN" >&2
+  echo "SHA-256 随版本变化，请与对应发布页的 geoip.metadb.sha256sum 核对: https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb.sha256sum" >&2
+  echo "可用 bash install.sh --kernel /path/to/mihomo --geo /path/to/geoip.metadb 离线安装。" >&2
+}
+
+vpn_prepare_geo() (
+  local conf_dir="$1" kernel="$2" source="${3:-}" dest stage file
+  mkdir -p "$conf_dir" || return 1
+  dest=$(vpn_mmdb_path "$conf_dir") || return 1
+  stage=$(mktemp -d "$conf_dir/.vpn-geo.XXXXXX") || return 1
+  trap 'rm -rf -- "$stage"' EXIT
+  file="$stage/geoip.metadb"
+  cat > "$stage/config.yaml" <<'YAML'
+geodata-mode: false
+geox-url:
+  mmdb: http://127.0.0.1:1/geoip.metadb
+rules:
+  - GEOIP,CN,DIRECT
+  - MATCH,DIRECT
+YAML
+  if [ -n "$source" ]; then
+    if ! cp -- "$source" "$file" || ! vpn_check_geo_candidate "$file" "$kernel"; then
+      echo "本地 GeoIP 文件校验失败: $source" >&2
+      vpn_geo_hint "$dest"
+      return 1
+    fi
+  else
+    if vpn_check_mmdb "$dest" && cp -- "$dest" "$file" &&
+       vpn_check_geo_candidate "$file" "$kernel"; then
+      return 0
+    fi
+    echo "→ 准备 GeoIP 数据: $dest" >&2
+    if ! { { [ -n "${VPN_GEO_URL:-}" ] &&
+             vpn_fetch_one "$VPN_GEO_URL" "$file" 120 '' vpn_check_geo_candidate "$kernel"; } ||
+           vpn_fetch "$VPN_GEO_OFFICIAL" "$file" 30 120 '' vpn_check_geo_candidate "$kernel" ||
+           vpn_fetch_one "$VPN_GEO_CDN" "$file" 120 '' vpn_check_geo_candidate "$kernel"; }; then
+      vpn_geo_hint "$dest"
+      return 1
+    fi
+  fi
+  # os.replace 不会把临时文件误移入同名目录。
+  if ! python3 -c 'import os, sys; os.replace(*sys.argv[1:])' "$file" "$dest"; then
+    vpn_geo_hint "$dest"
+    return 1
+  fi
+)
+
+vpn_prepare_config_geo() {
+  local conf="$1"
+  # 识别常见 YAML 规则写法（包括逻辑子规则）。DAT 模式交给 mihomo。
+  [ -f "$conf" ] || { echo "找不到配置: $conf" >&2; return 1; }
+  if grep -Ei "^[^#]*[[:space:](,\"'-]GEOIP[[:space:]]*," "$conf" >/dev/null &&
+     ! grep -Ei "^[^#]*[\"']?geodata-mode[\"']?[[:space:]]*:[[:space:]]*true([[:space:]},#]|$)" "$conf" >/dev/null; then
+    vpn_prepare_geo "$2" "$3"
+  fi
+}

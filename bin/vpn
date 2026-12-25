@@ -9,11 +9,11 @@ ACTIVE_FILE="$CONF_DIR/.active-config"   # 当前生效的配置文件路径
 SEL_FILE="$CONF_DIR/.selected-node"      # 最近一次手动选择的节点名
 LOG="$CONF_DIR/logs/mihomo.log"
 API="http://127.0.0.1:9090"
-GH_LATEST="https://api.github.com/repos/MetaCubeX/mihomo/releases/latest"
 PROXY_HTTP="http://127.0.0.1:7890"
 ROOT_HELPER="/usr/local/bin/vpn-root"
 CFG_HELPER="$HOME/.local/bin/vpncfg"
 PING_HELPER="$HOME/.local/bin/vpnping"
+. "$(dirname "$0")/vpn-assets" || exit 1
 
 # 生效配置：VPN_CONFIG 环境变量 > .active-config > 默认 config.yaml
 if [ -n "${VPN_CONFIG:-}" ]; then
@@ -80,6 +80,7 @@ need_group() {
 
 cmd_on() {
   need_root_helper
+  vpn_prepare_config_geo "$CONF" "$CONF_DIR" "$MIHOMO" || exit 1
   sudo -n "$ROOT_HELPER" start "$CONF" || die "启动失败（检查日志: vpn log）"
   # 内核起来后恢复上次手动选的节点（配置重载/换配置都会把选择重置成第一个）
   apply_saved_node
@@ -210,6 +211,8 @@ cmd_use() {
     path="$CONF_DIR/$name"
   fi
   [ -f "$path" ] || die "找不到配置: $path"
+  path="$(cd "$(dirname "$path")" && pwd)/$(basename "$path")"
+  vpn_prepare_config_geo "$path" "$CONF_DIR" "$MIHOMO" || return 1
   echo "$path" > "$ACTIVE_FILE"
   CONF="$path"
   echo "✓ 生效配置 → $path"
@@ -223,6 +226,7 @@ cmd_use() {
 
 cmd_reload() {
   api_up || die "内核未运行"
+  vpn_prepare_config_geo "$CONF" "$CONF_DIR" "$MIHOMO" || return 1
   local code
   code=$(api_curl -s -o /dev/null -w "%{http_code}" -X PUT --max-time 5 "$API/configs?force=true" \
     -d "$(P="$CONF" python3 -c "import os, json; print(json.dumps({'path': os.environ['P']}))")")
@@ -290,39 +294,20 @@ cmd_best() {
   cmd_node "$name"
 }
 
-cmd_restart() { cmd_off >/dev/null; sleep 1; cmd_on; }
+cmd_restart() { cmd_on; }
 
 # ---- 内核更新 ----
 
-# 联网取数据：先直连，失败再走本机代理（GitHub 直连不稳时兜底）
-fetch() {  # fetch <curl 参数...>
-  curl -fsSL --max-time 30 "$@" 2>/dev/null && return 0
-  curl -fsSL --max-time 30 -x "$PROXY_HTTP" "$@" 2>/dev/null
-}
-
 kernel_ver() { "$MIHOMO" -v 2>/dev/null | head -1 | awk '{print $3}'; }
 
-# 输出：<最新 tag> <下载地址> <大小>
 latest_kernel() {
-  local arch json
+  local arch
   case "$(uname -m)" in
     x86_64) arch="amd64" ;;
-    arm64)  arch="arm64" ;;
+    arm64) arch="arm64" ;;
     *) return 1 ;;
   esac
-  json=$(fetch "$GH_LATEST") || return 1
-  printf '%s' "$json" | ARCH="$arch" python3 -c "
-import os, json, sys
-d = json.load(sys.stdin)
-tag = d['tag_name']
-name = f'mihomo-darwin-{os.environ[\"ARCH\"]}-{tag}.gz'
-for a in d.get('assets', []):
-    if a['name'] == name:
-        print(tag, a['browser_download_url'], a['size'])
-        break
-else:
-    sys.exit(1)
-"
+  vpn_latest_kernel "$arch" "$PROXY_HTTP"
 }
 
 # 版本比较：$1 比 $2 新 → 0
@@ -336,7 +321,7 @@ cmd_check_update() {
   local cur tag info
   cur=$(kernel_ver)
   [ -n "$cur" ] || die "读不到当前内核版本（$MIHOMO -v 失败）"
-  info=$(latest_kernel) || die "查询 GitHub 失败（网络不通，可先 vpn on 再试）"
+  info=$(latest_kernel) || die "查询内核发布信息失败（可设置 VPN_DOWNLOAD_MIRROR）"
   tag=$(echo "$info" | awk '{print $1}')
   if ver_newer "$tag" "$cur"; then
     echo "当前内核: $cur"
@@ -348,13 +333,11 @@ cmd_check_update() {
 }
 
 cmd_upgrade() {
-  local cur tag url size tmp info
+  local cur tag url size digest tmp info
   cur=$(kernel_ver)
   [ -n "$cur" ] || die "读不到当前内核版本"
-  info=$(latest_kernel) || die "查询 GitHub 失败（网络不通，可先 vpn on 再试）"
-  tag=$(echo "$info" | awk '{print $1}')
-  url=$(echo "$info" | awk '{print $2}')
-  size=$(echo "$info" | awk '{print $3}')
+  info=$(latest_kernel) || die "查询内核发布信息失败（可设置 VPN_DOWNLOAD_MIRROR）"
+  read -r tag url size digest <<< "$info"
   if ! ver_newer "$tag" "$cur"; then
     echo "✓ 已是最新: ${cur}（无需更新）"
     return 0
@@ -364,7 +347,7 @@ cmd_upgrade() {
   UP_TMP="$tmp"
   trap '[ -n "${UP_TMP:-}" ] && rm -rf "$UP_TMP"' EXIT
   echo -n "下载中… "
-  fetch -o "$tmp/mihomo.gz" "$url" || die "下载失败"
+  vpn_fetch "$url" "$tmp/mihomo.gz" 180 180 "$PROXY_HTTP" vpn_check_kernel_archive "$size" "$digest" || die "下载失败"
   gunzip -f "$tmp/mihomo.gz" || die "解压失败"
   chmod 755 "$tmp/mihomo"
   "$tmp/mihomo" -v >/dev/null 2>&1 || die "下载的文件不是可执行内核"
@@ -374,7 +357,7 @@ cmd_upgrade() {
   now=$(kernel_ver)
   if api_up; then
     echo -n "重启内核… "
-    cmd_off >/dev/null 2>&1; sleep 1; cmd_on >/dev/null 2>&1
+    cmd_on >/dev/null || die "新版内核启动失败"
     echo "完成"
   fi
   echo "✓ 内核已更新: $cur → ${now}（旧版备份在 ${MIHOMO}.bak）"
@@ -389,7 +372,7 @@ cmd_uninstall() {
     echo "  • 开机自启  /Library/LaunchDaemons/com.vpn.mihomo.plist"
     echo "  • root 助手 ${ROOT_HELPER} 与 /etc/sudoers.d/vpn"
     echo "  • 配置目录  ${CONF_DIR}（配置、节点缓存、Geo 数据、日志）"
-    echo "  • 命令脚本  ~/.local/bin/{vpn,vpn-root,vpncfg,vpnping}"
+    echo "  • 命令脚本  ~/.local/bin/{vpn,vpn-root,vpncfg,vpnping,vpn-assets}"
     echo
     printf "确认全部删除？输入 yes 继续: "
     read -r ans
@@ -422,7 +405,7 @@ cmd_uninstall() {
 
   echo "→ 移除命令脚本"
   rm -f "$HOME/.local/bin/vpn" "$HOME/.local/bin/vpn-root" \
-        "$HOME/.local/bin/vpncfg" "$HOME/.local/bin/vpnping" || die "无法删除命令脚本"
+        "$HOME/.local/bin/vpncfg" "$HOME/.local/bin/vpnping" "$HOME/.local/bin/vpn-assets" || die "无法删除命令脚本"
 
   echo "✓ 已全部卸载（内核 / 自启 / sudoers / 配置 / 命令）"
 }
