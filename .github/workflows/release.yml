@@ -2,41 +2,73 @@ name: Publish VPN Kit
 on:
   push:
     tags: ['v*.*.*']
+    branches: [main]
+    paths: ['.github/release-tag']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to publish
+        required: true
 permissions:
   contents: read
 jobs:
-  test:
-    runs-on: macos-latest
-    timeout-minutes: 10
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - id: resolve
+        env:
+          REQUESTED_TAG: ${{ inputs.tag }}
+        run: |
+          tag="$REQUESTED_TAG"
+          if [[ $GITHUB_EVENT_NAME == push ]]; then
+            if [[ $GITHUB_REF_TYPE == tag ]]; then tag=$GITHUB_REF_NAME; else tag=$(cat .github/release-tag); fi
+          fi
+          [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+  test:
+    needs: resolve
+    runs-on: macos-latest
+    timeout-minutes: 10
+    env:
+      TAG: ${{ needs.resolve.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.resolve.outputs.tag }}
+          persist-credentials: false
       - run: |
-          test "$(bin/vpn _kit-version)" = "$GITHUB_REF_NAME"
+          test "$(bin/vpn _kit-version)" = "$TAG"
           python3 -B -m unittest discover -s tests -v
   publish:
-    needs: test
+    needs: [resolve, test]
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      TAG: ${{ needs.resolve.outputs.tag }}
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: refs/tags/${{ needs.resolve.outputs.tag }}
           persist-credentials: false
       - name: Test PowerShell scripts
         run: |
           pwsh -NoProfile -File tests/panel.ps1
           pwsh -NoProfile -File tests/update.ps1
-          USERPROFILE="$HOME" pwsh -NoProfile -Command '. ./windows/vpn-update.ps1; if ($KitVersion -cne $env:GITHUB_REF_NAME) { exit 1 }'
+          USERPROFILE="$HOME" pwsh -NoProfile -Command '. ./windows/vpn-update.ps1; if ($KitVersion -cne $env:TAG) { exit 1 }'
       - name: Publish tested tag
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          [[ $GITHUB_REF_NAME =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          asset="vpn-kit-$GITHUB_REF_NAME.zip"
+          [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          asset="vpn-kit-$TAG.zip"
           git archive --format=zip -o "$asset" HEAD
           sha256sum "$asset" > "$asset.sha256"
-          gh release create "$GITHUB_REF_NAME" "$asset" "$asset.sha256" --verify-tag \
-            --title "VPN Kit $GITHUB_REF_NAME" --notes-file RELEASE.md
+          gh release create "$TAG" "$asset" "$asset.sha256" --verify-tag \
+            --title "VPN Kit $TAG" --notes-file RELEASE.md
