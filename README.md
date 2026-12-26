@@ -40,6 +40,7 @@ vpn-kit/
 │   ├── vpn-root                   # root 助手：启停内核 + 设/清系统代理 + 安装内核
 │   ├── vpn-assets                 # 内核和 GeoIP 数据的下载及校验
 │   ├── vpncfg                     # 读写 YAML 里的 mode / tun
+│   ├── vpn_ui.py                  # 状态展示、剪贴板和交互控制台
 │   └── vpnping                    # 节点测速（vpn ping / vpn best 调用）
 ├── launchd/
 │   └── com.vpn.mihomo.plist       # 开机自启模板
@@ -48,6 +49,7 @@ vpn-kit/
 ├── windows/                       # Windows 版（PowerShell）
 │   ├── install.ps1                # 安装脚本（自动提权 + 下载内核 + 计划任务）
 │   ├── vpn.ps1                    # 主命令（同款命令）
+│   ├── vpn-ui.ps1                 # Windows 控制台与剪贴板
 │   ├── vpn-root.ps1               # 提权助手（计划任务 vpn-root 调用）
 │   ├── vpn-assets.ps1             # 内核和 GeoIP 数据的下载及校验
 │   ├── vpn.cmd                    # 包装，让 vpn 可直接在 cmd/PowerShell 里用
@@ -84,7 +86,7 @@ bash install.sh
 安装脚本会：
 
 1. 从 [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo/releases) 下载最新内核（可用 `--kernel <本地二进制>` 跳过下载）
-2. 把 `vpn` / `vpn-root` / `vpncfg` / `vpnping` 装到 `~/.local/bin`
+2. 把 `vpn` / `vpn-root` / `vpncfg` / `vpnping` / `vpn_ui.py` / `vpn-assets` 装到 `~/.local/bin`
 3. 在 `~/.config/vpn/` 准备并校验 MMDB 格式的 GeoIP 数据（默认 `geoip.metadb`），没有配置时放示例 `config.yaml`
 4. 装 root 助手 `/usr/local/bin/vpn-root` 与 `/etc/sudoers.d/vpn`（仅允许当前用户免密调用这一个命令）
 5. 装内核到 `/Library/PrivilegedHelperTools/mihomo`（root:wheel 755）
@@ -173,12 +175,39 @@ vpn reload        # 热重载
 vpn restart       # 或重启内核
 ```
 
+## 交互控制台
+
+直接运行 `vpn` 查看状态，`vpn status -v` 查看 PID、内存和完整配置路径。运行 `vpn ui` 打开控制台，按 `q` 退出后保持当前 VPN 状态。控制台只在打开时运行，沿用 macOS 的 Python 3 标准库和 Windows 自带的 PowerShell。
+
+| 操作 | 快捷键 |
+|---|---|
+| 上下移动、左右换栏、翻页 | ↑ ↓、← →、Page Up / Page Down |
+| 确认切换节点、配置或模式 | Enter |
+| 搜索当前列表 | `/` 后输入关键词，Enter 结束输入，再按 Enter 切换 |
+| 清空搜索、返回节点页 | Esc |
+| 测速、刷新 | `t`、`r` |
+| 复制所选节点名、配置路径或日志行 | `c` |
+| 复制 HTTP、SOCKS5、终端代理命令、当前配置路径 | `h`、`s`、`e`、`p` |
+| 切换模式、选择配置、浏览最近 200 行日志 | `m`、`f`、`l` |
+| 直接开启或关闭 VPN | `o` |
+
+节点列表最多显示 15 行。窗口宽度达到 80 列且一栏放不下时，自动分为两栏，按从左到右、从上到下的顺序排列。标题显示当前可见范围和总数。
+
+支持鼠标的终端可以点击方括号按钮，单击选中一项，双击确认切换，滚轮浏览。按钮只在 `vpn ui` 内有效。窗口最小为 42 列 × 10 行，窄屏隐藏的按钮仍可用快捷键操作。设定 `NO_COLOR=1` 可关闭配色。
+
+`*` 表示当前生效项，`›` 表示光标。测速只在按下 `t` 时发起，等待时可以浏览列表，测完后再切换。搜索和延迟排序都保留原编号，`vpn ping` 结果中的编号也可用于 `vpn node <序号>`。使用 `VPN_CONFIG` 固定配置时，先取消该环境变量再切换配置。
+
+`vpn copy env` 将代理设置命令复制到剪贴板，在目标终端粘贴并执行后才生效。macOS 输出 shell 命令，Windows 输出 PowerShell 命令。
+
 ## 命令速查
 
 ```
 日常开关
   vpn on / off / restart
   vpn status | st          内核/代理/配置/模式/TUN/节点/连通性
+  vpn status -v            完整诊断
+  vpn ui                   交互控制台
+  vpn copy http|socks|env|node|config
 
 模式与 TUN
   vpn mode rule|global|direct
@@ -234,7 +263,7 @@ vpn uninstall        # 列出将删除的内容，输入 yes 确认
 vpn uninstall -y     # 跳过确认
 ```
 
-会删除：内核（含 `.bak`）、LaunchDaemon、`/usr/local/bin/vpn-root`、`/etc/sudoers.d/vpn`、`~/.config/vpn`、`~/.local/bin/{vpn,vpn-root,vpncfg,vpnping,vpn-assets}`。
+会删除：内核（含 `.bak`）、LaunchDaemon、`/usr/local/bin/vpn-root`、`/etc/sudoers.d/vpn`、`~/.config/vpn`、`~/.local/bin/{vpn,vpn-root,vpncfg,vpnping,vpn-assets,vpn_ui.py}`。
 
 ## 常见问题
 
@@ -246,7 +275,7 @@ vpn uninstall -y     # 跳过确认
 
 **`vpn node` 提示找不到节点选择组？** 配置里需要一个 `type: select` 的 proxy-group；或用 `VPN_GROUP="你的组名" vpn node`。
 
-**TUN 不生效？** TUN 需要 root，只能通过 `vpn on` 由 `vpn-root` 启动；`vpn status` 里 TUN 应为 `on`。
+**TUN 不生效？** TUN 需要 root，只能通过 `vpn on` 由 `vpn-root` 启动；`vpn status -v` 里 TUN 应为 `on`。
 
 **节点选择重启后丢了？** 配置里加 `profile: {store-selected: true}`；本方案另外用 `~/.config/vpn/.selected-node` 记录上次手动选择，`vpn on` / `reload` / `use` 后自动恢复。
 

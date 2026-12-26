@@ -6,6 +6,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+# PowerShell binds -v to the common -Verbose parameter before collecting $Rest.
+$DetailedStatus = $PSBoundParameters['Verbose'] -or $Rest -contains '-v'
 
 $InstallDir = Join-Path $env:ProgramData "vpn"
 $Kernel     = Join-Path $InstallDir "mihomo.exe"
@@ -166,6 +168,10 @@ function Get-StatusShort {
 }
 
 function Cmd-Status {
+  if (-not $DetailedStatus -and -not [Console]::IsOutputRedirected) {
+    Show-VpnStatus
+    return
+  }
   $p = Get-KernelProcs | Select-Object -First 1
   if ($p) {
     $proc = Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue
@@ -267,14 +273,20 @@ function Cmd-Node {
   $proxies = (Invoke-ApiGet "/proxies").proxies
   $g = $proxies.PSObject.Properties[$group].Value
   if ($null -eq $Rest -or $Rest.Count -eq 0) {
-    Write-Host ("组: " + $group)
-    Write-Host ("当前: " + $g.now)
+    Write-Tone ("  " + (Safe-Text $group)) Cyan
+    Write-Host ("  当前 * " + (Safe-Text $g.now))
     $i = 1
-    foreach ($n in $g.all) { Write-Host ("{0,3}. {1}" -f $i, $n); $i++ }
+    foreach ($n in $g.all) {
+      $mark = if ($n -ceq $g.now) { "*" } else { " " }
+      Write-Tone (" {0} {1,4}  {2}" -f $mark, $i, (Safe-Text $n)) $(if ($mark -eq "*") { "Cyan" })
+      $i++
+    }
     return
   }
   $name = Get-ArgString
-  if ($name -match '^[0-9]+$') {
+  if ($Rest.Count -eq 2 -and $Rest[0] -eq '--name') {
+    $name = $Rest[1]
+  } elseif ($name -match '^[0-9]+$') {
     $idx = [int]$name
     $all = @($g.all)
     if ($idx -lt 1 -or $idx -gt $all.Count) { Die ("序号 $idx 超出范围（共 " + $all.Count + " 个节点）") }
@@ -301,26 +313,19 @@ function Cmd-Ping {
   $proxies = (Invoke-ApiGet "/proxies").proxies
   $g = $proxies.PSObject.Properties[$group].Value
   $now = $g.now
-  $rows = @()
-  foreach ($n in $g.all) {
-    if ($filt -and ($n -notlike "*$filt*")) { continue }
-    $d = 99999
-    $prop = $delay.PSObject.Properties[$n]
-    if ($prop -and ($prop.Value -is [int] -or $prop.Value -is [long])) { $d = [int]$prop.Value }
-    $rows += [pscustomobject]@{ Delay = $d; Name = $n }
-  }
-  $rows = $rows | Sort-Object Delay
+  $rows = @(Get-PanelRows $g.all $filt $delay)
   $ok = 0
   foreach ($r in $rows) {
     $mark = if ($r.Name -eq $now) { "*" } else { " " }
-    if ($r.Delay -lt 99999) {
-      Write-Host ("{0} {1,5} ms  {2}" -f $mark, $r.Delay, $r.Name)
+    if ($r.Delay -gt 0 -and $r.Delay -lt 99999) {
+      $color = if ($r.Delay -lt 100) { "Green" } elseif ($r.Delay -lt 250) { "Yellow" } else { "Red" }
+      Write-Tone (" {0} {1,4}  {2,5} ms  {3}" -f $mark, $r.Index, $r.Delay, (Safe-Text $r.Name)) $color
       $ok++
     } else {
-      Write-Host ("{0}   timeout  {1}" -f $mark, $r.Name)
+      Write-Tone (" {0} {1,4}      超时  {2}" -f $mark, $r.Index, (Safe-Text $r.Name)) Red
     }
   }
-  Write-Host ("`n共 {0} 个节点，可用 {1} 个；当前: {2}" -f $rows.Count, $ok, $now)
+  Write-Host ("`n共 {0} 个节点，可用 {1} 个；当前: {2}" -f $rows.Count, $ok, (Safe-Text $now))
 }
 
 function Cmd-Best {
@@ -335,10 +340,10 @@ function Cmd-Best {
   foreach ($prop in $delay.PSObject.Properties) {
     if ($prop.Name -in @("DIRECT", "REJECT", "PASS")) { continue }
     $v = $prop.Value
-    if (($v -is [int] -or $v -is [long]) -and $v -lt $bestDelay) { $bestDelay = [int]$v; $bestName = $prop.Name }
+    if (($v -is [int] -or $v -is [long]) -and $v -gt 0 -and $v -lt $bestDelay) { $bestDelay = [int]$v; $bestName = $prop.Name }
   }
   if (-not $bestName) { Die "没有可用节点" }
-  $script:Rest = @($bestName)
+  $script:Rest = @('--name',$bestName)
   Cmd-Node
 }
 
@@ -487,15 +492,20 @@ function Cmd-Uninstall {
   Remove-Item $ConfDir -Recurse -Force -ErrorAction SilentlyContinue
   Write-Host "→ 移除命令脚本"
   $bin = Join-Path $env:USERPROFILE ".local\bin"
-  Remove-Item (Join-Path $bin "vpn.ps1"), (Join-Path $bin "vpn.cmd"), (Join-Path $bin "vpn-root.ps1"), (Join-Path $bin "vpn-assets.ps1") -Force -ErrorAction SilentlyContinue
+  Remove-Item (Join-Path $bin "vpn.ps1"), (Join-Path $bin "vpn.cmd"), (Join-Path $bin "vpn-root.ps1"), (Join-Path $bin "vpn-assets.ps1"), (Join-Path $bin "vpn-ui.ps1") -Force -ErrorAction SilentlyContinue
   Write-Host "✓ 已全部卸载（内核 / 计划任务 / 配置 / 命令）"
 }
 
 function Cmd-Help {
-  Write-Host @"
+  $helpText = @"
 vpn —— 无 GUI 的 mihomo 终端控制台（Windows）
 
 用法: vpn <命令> [参数]
+
+交互控制台
+  ui            节点搜索、测速、切换、配置、日志（q 退出）
+  copy <类型>   http / socks / env / node / config
+  status -v     完整诊断信息
 
 日常开关
   on            开启：启动内核 + 设置系统代理
@@ -544,10 +554,16 @@ TUN 模式
   内核       %ProgramData%\vpn\mihomo.exe
   日志       %USERPROFILE%\.config\vpn\logs\mihomo.log
 "@
+  foreach ($line in $helpText -split "\r?\n") {
+    if ($line -match "^\S") { Write-Tone $line Cyan } else { Write-Host $line }
+  }
 }
 
+. (Join-Path $PSScriptRoot "vpn-ui.ps1")
 # ---- 分发 ----
 switch ($Command.ToLower()) {
+  "ui"       { Show-Panel }
+  "copy"     { Copy-VpnValue (Get-ArgString) }
   "on"       { Cmd-On }
   "start"    { Cmd-On }
   "off"      { Cmd-Off }

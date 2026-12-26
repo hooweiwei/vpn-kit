@@ -99,7 +99,7 @@ sudo /bin/bash "$KIT/bin/vpn-root" check-ports
 echo "→ 安装命令到 $BIN_DIR"
 mkdir -p "$BIN_DIR"
 install -m 755 "$KIT/bin/vpn" "$KIT/bin/vpn-root" "$KIT/bin/vpncfg" "$KIT/bin/vpnping" "$BIN_DIR/"
-install -m 644 "$KIT/bin/vpn-assets" "$BIN_DIR/"
+install -m 644 "$KIT/bin/vpn-assets" "$KIT/bin/vpn_ui.py" "$BIN_DIR/"
 
 # 3. 配置目录（没有配置就放示例）
 echo "→ 准备配置目录 $CONF_DIR"

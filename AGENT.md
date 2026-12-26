@@ -45,7 +45,7 @@ Windows 实现要点：系统代理走注册表 + WinINet 刷新 + `netsh winhtt
 逐条执行并确认：
 
 ```bash
-~/.local/bin/vpn status        # 内核: 运行中；系统代理: Yes；模式: rule；TUN: on；连通性: google 204
+~/.local/bin/vpn status -v     # 内核: 运行中；系统代理: Yes；模式: rule；TUN: on；连通性: google 204
 ~/.local/bin/vpn node          # 列出节点组与节点，当前节点带标记
 ~/.local/bin/vpn ping 香港      # 测速（按关键词过滤）
 ~/.local/bin/vpn off           # 关闭：系统代理 No、内核未运行
@@ -67,10 +67,10 @@ PATH：`install.sh` 会自动往 `~/.zshrc` 追加 `export PATH="$HOME/.local/bi
 | 现象 | 处理 |
 |---|---|
 | 端口 7890、7891 或 9090 被占用 | `sudo /usr/local/bin/vpn-root check-ports` 查看外部进程 PID，退出相应代理客户端后重试 |
-| `vpn status` 系统代理 No | `networksetup -listallnetworkservices` 看服务名，用 `VPN_SERVICE=... vpn on` |
+| `vpn status -v` 系统代理 No | `networksetup -listallnetworkservices` 看服务名，用 `VPN_SERVICE=... vpn on` |
 | 内核启动失败 | `vpn log`；检查 `~/.config/vpn/config.yaml` 语法（`/Library/PrivilegedHelperTools/mihomo -t -d ~/.config/vpn -f ~/.config/vpn/config.yaml`） |
 | GEOIP 规则启动失败 | 查看 `vpn log` 和安装器给出的 MMDB 路径。用与文件对应的 `geoip.metadb.sha256sum` 校验，按离线流程导入数据库。若 `geodata-mode: true`，检查 `GeoIP.dat`。 |
-| TUN 是 off | 必须由 `vpn on`（root）启动；确认 `vpn status` 里内核 user 是 root |
+| TUN 是 off | 必须由 `vpn on`（root）启动；确认 `vpn status -v` 里内核 user 是 root |
 | `vpn node` 说找不到节点选择组 | 配置里要有 `type: select` 的 proxy-group；或 `VPN_GROUP=组名` |
 | 重启后节点变了 | 配置加 `profile: {store-selected: true}`；方案也会用 `~/.config/vpn/.selected-node` 恢复 |
 | 开机没自启 | `launchctl print system/com.vpn.mihomo` 看状态；`/tmp/vpn-boot.log` 看日志 |

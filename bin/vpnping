@@ -9,17 +9,20 @@ import sys
 import urllib.parse
 import urllib.request
 
+sys.dont_write_bytecode = True
+from vpn_ui import show_nodes
+
 API = "http://127.0.0.1:9090"
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def get(path):
-    with OPENER.open(API + path, timeout=60) as r:
+def get(path, timeout=5):
+    with OPENER.open(API + path, timeout=timeout) as r:
         return json.load(r)
 
 
 def detect_group():
-    """返回 (组名, 组对象)。"""
+    """返回节点组名。"""
     env = os.environ.get("VPN_GROUP")
     if env:
         return env
@@ -43,16 +46,24 @@ def main():
         print("找不到节点选择组（可用 VPN_GROUP=组名 指定）", file=sys.stderr)
         sys.exit(1)
 
-    q = urllib.parse.quote(group)
+    if mode == "nodes":
+        show_nodes(group, get("/proxies")["proxies"].get(group, {}))
+        return
+
+    q = urllib.parse.quote(group, safe="")
     try:
-        delay = get(f"/group/{q}/delay?timeout={timeout}&url={urllib.parse.quote(url, safe='')}")
+        delay = get(f"/group/{q}/delay?timeout={timeout}&url={urllib.parse.quote(url, safe='')}", 60)
     except Exception as e:
         print(f"测速失败: {e}", file=sys.stderr)
         sys.exit(1)
 
+    if mode == "json":
+        print(json.dumps(delay))
+        return
+
     if mode == "best":
         cand = {k: v for k, v in delay.items()
-                if isinstance(v, int) and k not in ("DIRECT", "REJECT", "PASS")}
+                if isinstance(v, int) and v > 0 and k not in ("DIRECT", "REJECT", "PASS")}
         if not cand:
             print("没有可用节点", file=sys.stderr)
             sys.exit(1)
@@ -64,28 +75,11 @@ def main():
     now = proxies.get(group, {}).get("now")
     allnodes = proxies.get(group, {}).get("all", [])
 
-    rows = []
-    for n in allnodes:
-        if filt and filt not in n:
-            continue
-        d = delay.get(n)
-        rows.append((d if isinstance(d, int) else 99999, n))
-    rows.sort(key=lambda x: x[0])
-
-    if not rows:
-        print("没有匹配的节点")
-        return
-
-    ok = [r for r in rows if r[0] < 99999]
-    fail = [r for r in rows if r[0] >= 99999]
-    for d, n in ok:
-        mark = "*" if n == now else " "
-        print(f"{mark} {d:5d} ms  {n}")
-    for _, n in fail:
-        mark = "*" if n == now else " "
-        print(f"{mark}   timeout  {n}")
-    print(f"\n共 {len(rows)} 个节点，可用 {len(ok)} 个；当前: {now}")
+    show_nodes(group, {"now": now, "all": allnodes}, delay, filt)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (OSError, ValueError, KeyError) as error:
+        sys.exit(f"读取节点失败: {error}")

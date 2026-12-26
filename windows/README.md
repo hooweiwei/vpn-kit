@@ -15,7 +15,7 @@ powershell -ExecutionPolicy Bypass -File windows\install.ps1
 
 1. 从 GitHub 下载最新 `mihomo-windows-<amd64|arm64>-<tag>.zip` 到 `%ProgramData%\vpn\mihomo.exe`
 2. 校验并预置 GeoIP MMDB；尝试准备 `wintun.dll`（供 TUN 使用）
-3. 把 `vpn.ps1` / `vpn.cmd` 装到 `%USERPROFILE%\.local\bin`，`vpn-root.ps1` 装到 `%ProgramData%\vpn`
+3. 把 `vpn.ps1` / `vpn-ui.ps1` / `vpn-assets.ps1` / `vpn.cmd` 装到 `%USERPROFILE%\.local\bin`，`vpn-root.ps1` 装到 `%ProgramData%\vpn`
 4. 准备配置目录 `%USERPROFILE%\.config\vpn`（无配置时复制示例 `config.yaml`）
 5. 创建计划任务：
    - `vpn-root`：按需运行、最高权限（相当于 macOS 的 sudoers 免密，`vpn on/off` 不再弹 UAC）
@@ -42,10 +42,13 @@ vpn off
 
 ## 命令
 
-与 macOS 版一致：
+输入 `vpn ui` 打开[交互控制台](../README.md#交互控制台)，按 `q` 退出。首次打开时 PowerShell 按需加载 Windows 控制台输入接口。若当前终端不支持鼠标或策略限制 `Add-Type`，可使用键盘。复制功能使用 `Set-Clipboard`，`vpn copy env` 生成 PowerShell 命令。
 
 ```
 vpn on | off | restart | status
+vpn status -v
+vpn ui
+vpn copy http|socks|env|node|config
 vpn mode rule|global|direct
 vpn tun on|off
 vpn node [序号|名称]

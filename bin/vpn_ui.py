@@ -1,0 +1,487 @@
+"""Terminal presentation and on-demand controller. All mutations go through vpn."""
+import json
+import os
+from pathlib import Path
+import re
+import select
+import signal
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import tty
+import unicodedata
+import urllib.request
+
+BIN = Path(__file__).resolve().parent
+HOME = Path.home() / '.config/vpn'
+HTTP = 'http://127.0.0.1:7890'
+SOCKS = 'socks5://127.0.0.1:7891'
+MODES = {'rule': '规则分流', 'global': '全局代理', 'direct': '全部直连'}
+COPY = {'http': HTTP, 'socks': SOCKS,
+        'env': f'export http_proxy={HTTP}\nexport https_proxy={HTTP}'}
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def clean(value):
+    return re.sub(r'[\x00-\x1f\x7f-\x9f]', ' ', str(value))
+
+
+def paint(value, code):
+    if not sys.stdout.isatty() or 'NO_COLOR' in os.environ or os.getenv('TERM') == 'dumb':
+        return value
+    return f'\033[{code}m{value}\033[0m'
+
+
+def cell_width(c):
+    if unicodedata.combining(c) or c in '\ufe0f\u200d':
+        return 0
+    return 2 if unicodedata.east_asian_width(c) in 'WF' else 1
+
+
+def fit(text, limit):
+    size = 0
+    for i, c in enumerate(text):
+        size += cell_width(c)
+        if size > limit:
+            return text[:i]
+    return text
+
+
+def cell(text, width):
+    text = clean(text)
+    if fit(text, width) != text:
+        text = fit(text, width-1) + '…'
+    return text + ' ' * (width - sum(map(cell_width, text)))
+
+
+def rows(names, delays=None, query=''):
+    result = [(i, n) for i, n in enumerate(names, 1) if query.casefold() in n.casefold()]
+    if delays is not None:
+        result.sort(key=lambda pair: delay(delays, pair[1]) or float('inf'))
+    return result
+
+
+def delay(delays, name):
+    value = delays.get(name)
+    return value if isinstance(value, int) and value > 0 else None
+
+
+def node_line(index, name, current, delays, width=None, selected=False):
+    marker = ('›' if selected else ' ') + ('*' if name == current else ' ')
+    prefix = f'{marker} {index:4}  '
+    if delays is not None:
+        ms = delay(delays, name)
+        label = f'{ms:5} ms' if ms else '    超时'
+        prefix += paint(label, 31 if not ms or ms >= 250 else 33 if ms >= 100 else 32) + '  '
+    title = clean(name)
+    if width:
+        title = cell(title, width - (19 if delays is not None else 9))
+    if selected or name == current:
+        title = paint(title.rstrip(), '7' if selected else '1;36') + title[len(title.rstrip()):]
+    return prefix + title
+
+
+def show_nodes(group, data, delays=None, query=''):
+    now = data.get('now', '?')
+    items = rows(data.get('all', []), delays, query)
+    print(paint('  ' + clean(group), '1;36'), ' · 当前 *', clean(now))
+    for i, n in items:
+        print(node_line(i, n, now, delays))
+    if not items:
+        print('没有匹配的节点')
+    elif delays is not None:
+        count = sum(bool(delay(delays, n)) for _, n in items)
+        print(f'  可用 {count}/{len(items)} · vpn node <原序号> 切换')
+
+
+def run(*args):
+    p = subprocess.run([str(x) for x in args], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                       text=True, errors='replace')
+    if p.returncode:
+        raise ValueError(p.stdout.strip().splitlines()[-1] if p.stdout.strip() else '命令失败')
+    return p.stdout
+
+
+def api(path):
+    with OPENER.open('http://127.0.0.1:9090/' + path, timeout=3) as r:
+        return json.load(r)
+
+
+def group_data():
+    proxies = api('proxies')['proxies']
+    group = os.getenv('VPN_GROUP') or max(
+        (k for k, v in proxies.items() if k != 'GLOBAL' and v.get('type') == 'Selector'),
+        key=lambda k: len(proxies[k].get('all', [])), default='')
+    return group, proxies.get(group, {})
+
+
+def copy_value(kind, conf, node):
+    values = dict(COPY, config=conf, node=node)
+    if kind not in values:
+        raise ValueError('用法: vpn copy http|socks|env|node|config')
+    if not values[kind]:
+        raise ValueError('当前没有可复制的节点')
+    if subprocess.run(['pbcopy'], input=values[kind].encode()).returncode:
+        raise ValueError('无法写入剪贴板')
+    return '✓ 已复制 ' + kind
+
+
+def status(conf, pid, proxy):
+    print(paint('  VPN KIT', '1;36'), paint(' ● 内核运行中' if pid else ' ○ 内核未运行', 32 if pid else 33))
+    print('  系统代理  ' + {'Yes': '开启', 'No': '关闭'}.get(proxy, '未知'))
+    print('  配置      ' + clean(Path(conf).name))
+    if pid:
+        try:
+            cfg = api('configs')
+            _, data = group_data()
+            print('  节点      ' + paint(clean(data.get('now', '无选择组')), '1;36'))
+            print('  模式      ' + MODES.get(cfg.get('mode'), '?'),
+                  ' · TUN', '开启' if cfg.get('tun', {}).get('enable') else '关闭')
+        except (ValueError, OSError, KeyError):
+            print(paint('  无法读取控制接口', 33))
+    print('  HTTP      127.0.0.1:7890   SOCKS5  127.0.0.1:7891')
+    if pid:
+        print('  连通性    检测中…', end='', flush=True)
+        try:
+            code, seconds = run('curl', '-s', '-o', '/dev/null', '-w', '%{http_code} %{time_total}',
+                                '--max-time', '6', '-x', HTTP,
+                                'https://www.google.com/generate_204').split()
+            info = paint(f'Google 204 · {float(seconds)*1000:.0f} ms', 32) if code == '204' else paint('HTTP ' + clean(code), 33)
+        except (OSError, ValueError):
+            info = paint('探测失败', 31)
+        print(('\r\033[K' if os.getenv('TERM') != 'dumb' else '\n') + '  连通性    ' + info)
+    print(paint('  vpn ui  控制台    vpn status -v  诊断', 2))
+
+
+class Panel:
+    def __init__(self):
+        self.page = '节点'
+        self.query = self.message = ''
+        self.editing = False
+        self.pos = self.start = 0
+        self.click = (None, 0)
+        self.job = self.delays = None
+        self.refresh()
+
+    def refresh(self):
+        self.conf, pid, proxy = run(BIN/'vpn', '_state').splitlines()[:3]
+        self.running = bool(pid)
+        self.proxy = {'Yes': '开', 'No': '关'}.get(proxy, '?')
+        self.mode, self.tun, self.group, self.data = '?', '?', '', {}
+        if pid:
+            try:
+                cfg = api('configs')
+                self.mode = cfg.get('mode', '?')
+                self.tun = '开' if cfg.get('tun', {}).get('enable') else '关'
+                self.group, self.data = group_data()
+            except (ValueError, OSError, KeyError):
+                self.message = '无法读取控制接口 · r 重试'
+        self.now = self.data.get('now', '')
+        previous = getattr(self, 'snapshot', None)
+        self.snapshot = (self.conf, self.group, self.data.get('all', []))
+        if previous != self.snapshot or not pid:
+            self.delays = None
+        self.open('节点')
+
+    def open(self, page):
+        self.page, self.query, self.editing = page, '', False
+        self.pos = self.start = 0
+        self.click = (None, 0)
+        if page == '节点':
+            self.names = self.data.get('all', [])
+            if self.now in self.names:
+                self.pos = [n for _, n in rows(self.names, self.delays)].index(self.now)
+        elif page == '配置':
+            self.names = sorted(p.name for p in HOME.glob('*.yaml') if p.is_file())
+        elif page == '日志':
+            self.names = run(BIN/'vpn', 'log', 200).splitlines()
+            self.pos = max(0, len(self.names)-1)
+        else:
+            self.names = list(MODES)
+
+    def draw(self):
+        cols, height = os.get_terminal_size()
+        w = min(cols-1, 125)
+        self.hits = {}
+        lines = []
+        roomy = height >= 19
+        rule = '─' * w
+        slot = max(8, w // 5)
+
+        def line(s, style=None):
+            s = fit(clean(s), w)
+            lines.append(paint(s, style) if style else s)
+
+        def buttons(entries):
+            labels = []
+            for i, (key, caption) in enumerate(entries):
+                label = '[' + caption + ']'
+                if sum(map(cell_width, label)) > slot-1:
+                    label = '[' + caption.split()[0] + ']'
+                for col in range(1+i*slot, 1+i*slot+sum(map(cell_width, label))):
+                    self.hits[col, len(lines)+1] = key
+                labels.append(cell(label, slot))
+            lines.append(paint(''.join(labels), 36))
+
+        status = ['VPN KIT', '● 运行中' if self.running else '○ 未运行',
+                  '系统代理 ' + self.proxy, 'TUN ' + self.tun, MODES.get(self.mode, '—')]
+        if slot < 12:
+            status[1] = status[1][2:]
+            status[2] = '代理 ' + self.proxy
+        line(''.join(cell(v, slot) for v in status), '1;32' if self.running else '1;33')
+        line(cell('节点 ' + (self.now or '—'), slot*2-1) + ' ' +
+             cell('配置 ' + Path(self.conf).name, w-slot*2))
+        if roomy:
+            line(rule, 2)
+        buttons([('h', 'h HTTP:7890' if slot >= 15 else 'h HTTP'),
+                 ('s', 's SOCKS:7891' if slot >= 15 else 's SOCKS'),
+                 ('e', 'e 环境变量'), ('p', 'p 配置路径'), ('r', 'r 刷新')])
+        buttons([('o', 'o 关闭' if self.running else 'o 开启'), ('m', 'm 模式'),
+                 ('f', 'f 配置'), ('l', 'l 日志'), ('q', 'q 退出')])
+        tools = [('enter', '切换')] if self.page != '日志' else []
+        if self.page == '节点':
+            tools.append(('t', 't 测速'))
+        buttons(tools + [('/', '/ 搜索'), ('c', 'c 复制'), ('esc', 'Esc 返回')])
+        if roomy:
+            line(rule, 2)
+        self.items = rows(self.names, self.delays if self.page == '节点' else None, self.query)
+        count = len(self.items)
+        self.pos = min(max(0, self.pos), max(0, count-1))
+        nodes = self.page == '节点'
+        header = roomy and nodes
+        capacity = max(1, height-len(lines)-3-int(header))
+        depth = min(15, capacity) if nodes else capacity
+        self.across = 2 if nodes and w >= 79 and count > depth else 1
+        width = (w-3)//2 if self.across == 2 else w
+        self.size = depth*self.across
+        # Keep pairs together while scrolling, including an odd final row.
+        last = max(0, (count+self.across-1)//self.across-depth)
+        top = min(self.start//self.across, last, self.pos//self.across)
+        self.start = max(top, self.pos//self.across-depth+1)*self.across
+        end = min(count, self.start+self.size)
+        span = f'{self.start+1}–{end}/{count}' if count else '0/0'
+        line(f' {self.page}  {span}   ' +
+             ('搜索  ' + self.query + '▏' if self.editing else self.query or self.group), '1;36')
+        if header:
+            heading = '      #      延迟  节点名称' if self.delays is not None else '      #  节点名称'
+            line(' │ '.join([cell(heading, width)]*self.across), 2)
+        for j in range(self.start, end, self.across):
+            if nodes:
+                parts = []
+                for k in range(j, min(j+self.across, end)):
+                    i, n = self.items[k]
+                    parts.append(node_line(i, n, self.now, self.delays, width, k == self.pos))
+                    left = 1+(k-j)*(width+3)
+                    for x in range(left, left+width):
+                        self.hits[x, len(lines)+1] = k
+                lines.append(paint(' │ ', 2).join(parts))
+            else:
+                n = self.items[j][1]
+                current = (self.page == '配置' and str(HOME/n) == self.conf) or (self.page == '模式' and n == self.mode)
+                title = MODES[n] if self.page == '模式' else n
+                line(('› ' if j == self.pos else '  ') + ('* ' if current else '  ') + title, 7 if j == self.pos else None)
+                self.hits[0, len(lines)] = j
+        if not count:
+            line(' 暂无结果' if self.running else ' 按 o 启动 VPN', 2)
+        if self.message or self.job:
+            line(' ' + ('测速中… 仍可浏览，q 退出' if self.job else self.message),
+                 32 if self.message.startswith('✓') else 33)
+        else:
+            line(rule, 2)
+        line(' Enter 完成搜索   Esc 清除' if self.editing else
+             (' ↑↓←→' if self.across == 2 else ' ↑↓') + ' 移动  Enter 确认  * 当前  PgUp/PgDn 翻页  q 退出', 2)
+        self.small = cols < 42 or height < 10
+        if self.small:
+            lines = [fit('窗口过小 · 需要 42×10 · q 退出', w)]
+            self.hits.clear()
+        print('\033[H' + '\r\n'.join(s+'\033[K' for s in lines)+'\033[J', end='', flush=True)
+
+    def action(self, key):
+        if self.small:
+            return key == 'q'
+        if isinstance(key, tuple):
+            b, x, y = key
+            if b in (64, 65):
+                step = (-3 if b == 64 else 3)*self.across
+                self.start = max(0, self.start+step)
+                self.pos += step
+                return
+            key = self.hits.get((x, y), self.hits.get((0, y)))
+            if b != 0 or key is None:
+                return
+            self.editing = False
+            if isinstance(key, int):
+                self.pos = key
+                target = self.items[key]
+                last, when = self.click
+                self.click = target, time.monotonic()
+                if last != target or time.monotonic()-when > .4:
+                    return
+                key = 'enter'
+        if self.editing:
+            if key == 'esc':
+                self.query, self.editing = '', False
+            elif key in ('enter', 'up', 'down'):
+                self.editing = False
+            elif key == 'back':
+                self.query = self.query[:-1]
+            elif len(key) == 1 and key.isprintable():
+                self.query += key
+            self.pos = 0
+            return
+        if key == 'q':
+            return True
+        self.message = ''
+        if key in ('left', 'right') and self.across == 2:
+            self.pos = self.pos//2*2 + int(key == 'right')
+        elif key in ('up', 'down', 'pgup', 'pgdn'):
+            self.pos += {'up':-self.across, 'down':self.across, 'pgup':-self.size, 'pgdn':self.size}[key]
+        elif key == '/':
+            self.editing = True
+        elif key == 'esc':
+            if self.query:
+                self.query, self.pos = '', 0
+            else:
+                self.open('节点')
+        elif key in ('f','l','m'):
+            self.open({'f':'配置','l':'日志','m':'模式'}[key])
+        elif key in ('h','s','p','e','c'):
+            kind = {'h':'http','s':'socks','e':'env','p':'config','c':'node'}[key]
+            if key == 'c' and self.items:
+                name = self.items[self.pos][1]
+                if self.page == '配置':
+                    self.message = copy_value('config', str(HOME/name), '')
+                else:
+                    self.message = copy_value(kind, self.conf, name)
+            elif key != 'c':
+                self.message = copy_value(kind, self.conf, self.now)
+        elif self.job:
+            return
+        elif key == 't' and (not self.group or self.page != '节点'):
+            self.message = '请先在节点页选择可用的节点组'
+        elif key == 't':
+            self.output = tempfile.TemporaryFile()
+            self.job = subprocess.Popen([BIN/'vpnping', 'json'], stdout=self.output,
+                                        stderr=subprocess.STDOUT, env=dict(os.environ, VPN_GROUP=self.group))
+        elif key == 'r':
+            if self.page == '日志':
+                self.open('日志')
+            else:
+                self.refresh()
+        elif key == 'o':
+            self.execute('off' if self.running else 'on')
+        elif key == 'enter' and self.items:
+            _, name = self.items[self.pos]
+            if self.page == '配置':
+                if os.getenv('VPN_CONFIG'):
+                    raise ValueError('请先取消 VPN_CONFIG 环境变量')
+                self.execute('use', HOME/name)
+            elif self.page == '模式':
+                self.execute('mode', name)
+            elif self.page == '节点':
+                self.execute('node', '--name', name)
+
+    def execute(self, *args):
+        self.message = '执行中…'
+        self.draw()
+        result = run(BIN/'vpn', *args)
+        self.message = result.strip().splitlines()[-1] if result.strip() else '完成'
+        self.refresh()
+
+    def finish_ping(self):
+        job, self.job = self.job, None
+        with self.output as f:
+            f.seek(0)
+            result = f.read().decode(errors='replace')
+        if job.returncode:
+            raise ValueError(result.strip() or '测速失败')
+        self.delays = json.loads(result)
+        if self.page == '节点' and self.items:
+            selected = self.items[self.pos]
+            self.pos = rows(self.names, self.delays, self.query).index(selected)
+        self.click = (None, 0)
+        self.message = '测速完成 · 已按延迟排序，编号不变'
+
+
+def read_key():
+    def byte():
+        data = os.read(0, 1)
+        if not data:
+            raise EOFError
+        return data
+    data = byte()
+    if data == b'\033':
+        while len(data) < 40 and select.select([0], [], [], .04)[0]:
+            data += byte()
+            if len(data) == 2 and data[1:] not in (b'[', b'O'):
+                break
+            if len(data) >= 3 and 64 <= data[-1] <= 126:
+                break
+        if data == b'\033[M':
+            # Legacy xterm mouse reports have three additional bytes.
+            return tuple(byte()[0] - 32 for _ in range(3))
+        match = re.fullmatch(rb'\033\[<(\d+);(\d+);(\d+)M', data)
+        if match:
+            return tuple(map(int, match.groups()))
+        return {b'\033':'esc', b'\033[A':'up', b'\033[B':'down',
+                b'\033[C':'right', b'\033[D':'left', b'\033[5~':'pgup', b'\033[6~':'pgdn'}.get(data, '')
+    while len(data) < 4:
+        try:
+            return {b'\r':'enter', b'\n':'enter', b'\x7f':'back', b'\x08':'back'}.get(data, data.decode())
+        except UnicodeDecodeError:
+            data += byte()
+    return data.decode(errors='replace')
+
+
+def main():
+    if not sys.stdin.isatty() or not sys.stdout.isatty() or os.getenv('TERM') == 'dumb':
+        sys.exit('vpn ui 需要交互终端，请使用 vpn status')
+    panel = Panel()
+    old = termios.tcgetattr(0)
+    def stop(*_):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGHUP, stop)
+    try:
+        tty.setcbreak(0)
+        print('\033[?1049h\033[?25l\033[?1000h\033[?1006h', end='')
+        while True:
+            panel.draw()
+            size = os.get_terminal_size()
+            try:
+                while size == os.get_terminal_size():
+                    if panel.job and panel.job.poll() is not None:
+                        panel.finish_ping()
+                        break
+                    if select.select([0], [], [], .15 if panel.job else .5)[0]:
+                        if panel.action(read_key()):
+                            return
+                        break
+            except (OSError, ValueError, KeyError) as error:
+                panel.message = str(error)
+    finally:
+        termios.tcsetattr(0, termios.TCSADRAIN, old)
+        print('\033[?1006l\033[?1000l\033[?25h\033[?1049l', end='', flush=True)
+        if panel.job:
+            panel.job.kill()
+            panel.job.wait()
+            panel.output.close()
+
+
+if __name__ == '__main__':
+    try:
+        command, conf, arg = sys.argv[1:4]
+        if command == 'status':
+            status(conf, arg, sys.argv[4])
+        elif command == 'copy':
+            node = group_data()[1].get('now') if arg == 'node' else None
+            print(copy_value(arg, conf, node))
+        else:
+            main()
+    except (KeyboardInterrupt, EOFError):
+        pass
+    except (OSError, ValueError, KeyError) as error:
+        sys.exit(clean(error))
