@@ -377,11 +377,11 @@ function Compare-Version([string]$a, [string]$b) {
 function Cmd-CheckUpdate {
   $cur = Get-KernelVer
   if (-not $cur) { Die "读不到当前内核版本（$Kernel -v 失败）" }
-  $latest = Get-VpnRelease $ProxyHttp
-  if (-not $latest) { Die "查询内核发布信息失败（可设置 VPN_DOWNLOAD_MIRROR）" }
-  if (Compare-Version $latest.tag $cur) {
+  try { $latest = Get-CheckedTag 'MetaCubeX/mihomo' $ProxyHttp }
+  catch { Die "内核检查失败 · $_" }
+  if (Compare-Version $latest $cur) {
     Write-Host ("当前内核: " + $cur)
-    Write-Host ("最新版本: " + $latest.tag)
+    Write-Host ("最新版本: " + $latest)
     Write-Host "→ 有新版本，执行 vpn upgrade core 更新"
   } else {
     Write-Host ("✓ 已是最新: " + $cur)

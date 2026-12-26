@@ -318,11 +318,10 @@ def v(s):
 sys.exit(0 if v(sys.argv[1]) > v(sys.argv[2]) else 1)" "$1" "$2"; }
 
 cmd_check_update() {
-  local cur tag info
+  local cur tag
   cur=$(kernel_ver)
   [ -n "$cur" ] || die "读不到当前内核版本（$MIHOMO -v 失败）"
-  info=$(latest_kernel) || die "查询内核发布信息失败（可设置 VPN_DOWNLOAD_MIRROR）"
-  tag=$(echo "$info" | awk '{print $1}')
+  tag=$(kit core-tag "$PROXY_HTTP") || return 1
   if ver_newer "$tag" "$cur"; then
     echo "当前内核: $cur"
     echo "最新版本: $tag"

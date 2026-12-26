@@ -1,16 +1,15 @@
-## VPN Kit v1.0.1 控制台视觉优化
+## VPN Kit v1.0.2 更新检查修复
 
-- `vpn ui` 在顶部居中显示名称和版本号，状态栏和快捷键区随窗口宽度调整间距。窗口低于 19 行时自动收起标题框。
-- 绿色圆点标记当前连接，箭头标记光标位置。支持真彩色的终端还会显示浅蓝灰色选中背景。
-- 节点列表按可用宽度分列显示名称、线路和倍率。保留键盘导航、鼠标点击、滚动、测速和复制。
+- GitHub API 限流或连接失败时，控制台和 `vpn check-update` 可从 GitHub 正式发布页查询版本。
+- 工具和内核版本分开缓存 5 分钟，只缓存成功的查询。升级时重新获取发布信息。
+- API 和发布页均不可用时显示简短原因。若 GitHub 提供限流恢复时间，按本地时间提示重试。
+- `vpn upgrade kit` 支持从官方发布页读取安装包的 SHA-256，缺少校验值或文件不匹配时停止。内核安装仍沿用原来的 API、镜像和校验流程。
 
-### 从 v1.0.0 更新
+### 更新方式
 
-运行 `vpn upgrade kit`，然后重新打开 `vpn ui`。更新工具无需重启 VPN，也不会更新 mihomo 内核。可用 `vpn version` 确认版本，或用 `vpn rollback` 回退。
+已安装 v1.0.0 或 v1.0.1 的用户运行 `vpn upgrade kit`，再打开 `vpn ui`。工具升级不重启 VPN。
 
-### 从更早版本更新
-
-请先备份个人配置，再下载 **vpn-kit-v1.0.1.zip** 并解压。在包含 install.sh 的目录运行对应命令，无需卸载。安装器保留已有 config.yaml，会重新安装并启动内核，网络可能短暂中断。
+如果旧版本正在遭遇 API 限流，请等额度恢复后重试。也可下载 **vpn-kit-v1.0.2.zip**，备份个人配置并解压后，在包含 install.sh 的目录运行对应命令。安装器保留已有 config.yaml，会重新安装并启动内核，网络可能短暂中断。
 
 - macOS 运行 `bash install.sh`
 - Windows PowerShell 运行 `powershell -ExecutionPolicy Bypass -File .\windows\install.ps1`

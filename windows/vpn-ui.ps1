@@ -480,8 +480,8 @@ function Show-Panel {
             Write-PanelLine $footer '正在访问 GitHub…' Yellow
             if ($expected) { $message = [string](Update-Kit upgrade $expected 6>&1) }
             else {
-              $latest = Get-KitRelease
-              if (Compare-Version $latest.Tag $KitVersion) { $offer = $latest.Tag }
+              $latest = Get-CheckedTag
+              if (Compare-Version $latest $KitVersion) { $offer = $latest }
               else { $message = "✓ VPN Kit 已是最新 $KitVersion" }
             }
           }

@@ -10,12 +10,15 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 
-VERSION = 'v1.0.1'
+VERSION = 'v1.0.2'
 BIN = Path(__file__).resolve().parent
 STATE = Path.home()/'.local/state/vpn-kit'
 REPO = 'hooweiwei/vpn-kit'
+CORE = 'MetaCubeX/mihomo'
+CACHE_SECONDS = 300
 FILES = ('vpn-assets', 'vpn_update.py', 'vpn_ui.py', 'vpncfg', 'vpnping', 'vpn')
 
 
@@ -25,22 +28,112 @@ def version(tag):
     return tuple(map(int, tag[1:].split('.')))
 
 
-def fetch(url):
-    return subprocess.check_output(['curl', '-q', '-fsSL', '--proto', '=https',
-                                    '--max-time', '30', '--max-filesize', '4194304', url])
+class RequestError(ValueError):
+    pass
 
 
-def latest():
-    release = json.loads(fetch(f'https://api.github.com/repos/{REPO}/releases/latest'))
+def fetch(url, *, location=False, proxy=None):
+    # Capture headers separately so failed responses never expose raw curl commands.
+    with tempfile.TemporaryDirectory() as tmp:
+        headers = Path(tmp)/'headers'
+        cmd = ['curl', '-q', '-sL', '--proto', '=https', '--connect-timeout', '8',
+               '--max-time', '30', '--max-filesize', '4194304', '-D', str(headers),
+               '-w', '\n%{http_code} %{url_effective}']
+        if location:
+            cmd += ['-o', os.devnull]
+        if proxy:
+            cmd += ['-x', proxy]
+        proc = subprocess.run(cmd + [url], stdout=subprocess.PIPE)
+        if proc.returncode:
+            raise RequestError('连接超时，请检查网络或代理' if proc.returncode == 28 else '下载失败，请检查网络或代理')
+        body, _, info = proc.stdout.rpartition(b'\n')
+        status, _, final = info.decode().partition(' ')
+        if status == '200':
+            return final if location else body
+        last = headers.read_text(errors='replace').split('HTTP/')[-1]
+        if status in ('403', '429') and (status == '429' or b'rate limit' in body.lower()
+                                        or re.search(r'(?im)^x-ratelimit-remaining:\s*0\s*$', last)):
+            reset = re.search(r'(?im)^x-ratelimit-reset:\s*(\d{1,10})\s*$', last)
+            retry = re.search(r'(?im)^retry-after:\s*(\d{1,6})\s*$', last)
+            until = int(reset[1]) if reset else time.time() + int(retry[1]) if retry else 0
+            when = time.strftime('%H:%M:%S', time.localtime(until)) + ' 后' if until > time.time() else '稍后'
+            raise RequestError(f'GitHub 请求受限，请{when}重试')
+        raise RequestError(f'GitHub 请求失败 (HTTP {status})')
+
+
+def release_info(repo, proxy=''):
+    api = f'https://api.github.com/repos/{repo}/releases/latest'
+    web = f'https://github.com/{repo}/releases'
+    try:
+        release = json.loads(fetch(api))
+    except RequestError as original:
+        try:
+            final = fetch(web+'/latest', location=True)
+            if not final.startswith(web+'/tag/'):
+                raise RequestError('发布页地址异常')
+            tag = final[len(web+'/tag/'):]
+            version(tag)
+            return tag, None
+        except ValueError:
+            if repo == CORE:
+                mirror = os.getenv('VPN_DOWNLOAD_MIRROR', '').rstrip('/')
+                sources = []
+                if mirror:
+                    sources.append((mirror+'/'+api, ''))
+                if proxy:
+                    sources.append((api, proxy))
+                for url, via in sources:
+                    try:
+                        release = json.loads(fetch(url, proxy=via))
+                        break
+                    except ValueError:
+                        continue
+                else:
+                    raise original
+            else:
+                raise original
     tag = release['tag_name']
     version(tag)
     if release['draft'] or release['prerelease']:
         raise ValueError('非正式发布')
+    return tag, release
+
+
+def checked_tag(repo, proxy=''):
+    # Cache only display data. Installs always re-resolve the release and digest.
+    path = STATE/('kit.tag' if repo == REPO else 'core.tag')
+    try:
+        if 0 <= time.time() - path.stat().st_mtime < CACHE_SECONDS:
+            tag = path.read_text().strip()
+            version(tag)
+            return tag
+    except (OSError, ValueError):
+        pass
+    tag, _ = release_info(repo, proxy)
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=STATE) as tmp:
+            temp = Path(tmp)/'tag'
+            temp.write_text(tag)
+            os.replace(temp, path)
+    except OSError:
+        pass
+    return tag
+
+
+def latest():
+    tag, release = release_info(REPO)
     name = f'vpn-kit-{tag}.zip'
-    asset = next((a for a in release['assets'] if a['name'] == name), None)
-    if not asset or not re.fullmatch('sha256:[a-f0-9]{64}', asset.get('digest') or ''):
-        raise ValueError('找不到带 SHA-256 校验的发布包')
-    return tag, f'https://github.com/{REPO}/releases/download/{tag}/{name}', asset['digest']
+    if release is None:
+        html = fetch(f'https://github.com/{REPO}/releases/expanded_assets/{tag}').decode()
+        match = re.search(r'<clipboard-copy\b[^>]*aria-label="Copy to clipboard digest for ' +
+                          re.escape(name) + r'"[^>]*\bvalue="(sha256:[a-f0-9]{64})"', html)
+        digest = match[1] if match else ''
+    else:
+        digest = next((a.get('digest') for a in release['assets'] if a['name'] == name), '')
+    if not re.fullmatch('sha256:[a-f0-9]{64}', digest or ''):
+        raise ValueError('缺少官方 SHA-256 校验信息，已停止更新')
+    return tag, f'https://github.com/{REPO}/releases/download/{tag}/{name}', digest
 
 
 def unpack(data, digest, stage):
@@ -99,13 +192,19 @@ def apply(source, tag):
 
 
 def update(action, expected=''):
+    if action == 'core-tag':
+        print(checked_tag(CORE, expected))
+        return
     if action not in ('probe', 'version', 'upgrade', 'rollback', 'check'):
         raise ValueError('未知操作')
     if action == 'version':
         print(VERSION)
         return
     if action != 'rollback':
-        tag, url, digest = latest()
+        if action == 'upgrade':
+            tag, url, digest = latest()
+        else:
+            tag = checked_tag(REPO)
         if action == 'probe':
             print(tag)
             return
@@ -141,5 +240,7 @@ def update(action, expected=''):
 if __name__ == '__main__':
     try:
         update(*sys.argv[1:])
+    except (KeyError, TypeError, json.JSONDecodeError):
+        sys.exit('GitHub 发布信息格式异常，请稍后重试')
     except Exception as exc:
-        sys.exit('VPN Kit 更新失败 · '+str(exc))
+        sys.exit(('内核检查失败 · ' if sys.argv[1:2] == ['core-tag'] else 'VPN Kit 更新失败 · ')+str(exc))
