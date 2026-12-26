@@ -71,18 +71,83 @@ def delay(delays, name):
     return value if isinstance(value, int) and value > 0 else None
 
 
-def node_line(index, name, current, delays, width=None, selected=False):
-    marker = ('›' if selected else ' ') + ('*' if name == current else ' ')
+# True color, indexed color and basic terminal fallbacks.
+PALETTE = {
+    'text': ('208;213;218', 252, '39'),
+    'title': ('242;244;246', 255, '1'),
+    'muted': ('146;158;168', 246, '90'),
+    'rule': ('70;81;90', 239, '90'),
+    'key': ('170;207;225', 152, '36'),
+    'live': ('147;200;164', 114, '32'),
+    'warn': ('227;194;133', 180, '33'),
+    'bad': ('224;143;143', 174, '31'),
+}
+
+
+def panel_style(role, focus=False):
+    rgb, index, basic = PALETTE[role]
+    if os.getenv('COLORTERM') in ('truecolor', '24bit'):
+        bg = '35;49;59' if focus else '16;20;23'
+        code = f'48;2;{bg};38;2;{rgb}'
+    elif '256' in os.getenv('TERM', ''):
+        code = f'48;5;{235 if focus else 233};38;5;{index}'
+    else:
+        return ('7;' if focus else '') + basic
+    return code + (';1' if role == 'title' else '')
+
+
+def segment(text, role='text', focus=False):
+    return paint(text, panel_style(role, focus))
+
+
+def node_fields(name):
+    parts = [part.strip() for part in name.split('|')]
+    if len(parts) > 1 and all(parts):
+        rate = parts.pop() if re.fullmatch(r'[xX×]\d+(?:\.\d+)?', parts[-1]) else ''
+        return parts[0], ' | '.join(parts[1:]), rate
+    return name, '', ''
+
+
+def panel_node(width, timed, item=None, current='', delays=None, focus=False):
+    heading = item is None
+    index, name = item or ('#', '节点名称')
+    active = not heading and name == current
+    def field(text, role='muted'):
+        return segment(text, role, focus)
+    result = field('›' if focus else ' ', 'key') + field('●' if active else ' ', 'live')
+    result += field(cell(f'{index:>4}', 5) + ' ')
+    space = width - 8
+    if timed:
+        ms = None if heading else delay(delays, name)
+        label = '   延迟  ' if heading else f'{ms:4} ms  ' if ms else '   超时  '
+        tone = 'muted' if heading or (ms and ms < 100) else 'warn' if ms and ms < 250 else 'bad'
+        result += field(cell(label, 9), tone)
+        space -= 9
+    role = 'muted' if heading else 'live' if active else 'title' if focus else 'text'
+    if space < 30:
+        return result + field(cell(name, space), role)
+    title, route, rate = ('节点名称', '线路', '倍率') if heading else node_fields(name)
+    if not route and not rate:
+        return result + field(cell(title, space), role)
+    # Share surplus width between the three fields, keeping both gutters.
+    extra = space - 30
+    name_width = 14 + extra * 2 // 5
+    route_width = 8 + extra * 3 // 10
+    rate_width = space - name_width - route_width - 2
+    return result + field(cell(title, name_width), role) + field(
+        ' ' + cell(route, route_width) + ' ' + cell(rate, rate_width))
+
+
+def node_line(index, name, current, delays):
+    marker = ' *' if name == current else '  '
     prefix = f'{marker} {index:4}  '
     if delays is not None:
         ms = delay(delays, name)
         label = f'{ms:5} ms' if ms else '    超时'
         prefix += paint(label, 31 if not ms or ms >= 250 else 33 if ms >= 100 else 32) + '  '
     title = clean(name)
-    if width:
-        title = cell(title, width - (19 if delays is not None else 9))
-    if selected or name == current:
-        title = paint(title.rstrip(), '7' if selected else '1;36') + title[len(title.rstrip()):]
+    if name == current:
+        title = paint(title, '1;36')
     return prefix + title
 
 
@@ -213,7 +278,8 @@ class Panel:
         lines = []
         roomy = height >= 19
         rule = '─' * w
-        slot = max(8, w // 5)
+        # Reserve the last column for [Esc] 返回 instead of a full fifth.
+        slot = max(8, w // 5, (w - 11) // 4)
 
         def line(s, style=None):
             s = fit(clean(s), w)
@@ -222,35 +288,55 @@ class Panel:
         def buttons(entries):
             labels = []
             for i, (key, caption) in enumerate(entries):
-                label = '[' + caption + ']'
-                if sum(map(cell_width, label)) > slot-1:
-                    label = '[' + caption.split()[0] + ']'
-                for col in range(1+i*slot, 1+i*slot+sum(map(cell_width, label))):
+                hot, _, action = caption.partition(' ')
+                label = '[' + hot + '] ' + action
+                span = min(slot, w-i*slot)
+                if fit(label, span-1) != label:
+                    label = '[' + hot + ']'
+                    hot = label[1:label.index(']')]
+                left = 1+i*slot
+                for col in range(left, left+sum(map(cell_width, label))):
                     self.hits[col, len(lines)+1] = key
-                labels.append(cell(label, slot))
-            lines.append(paint(''.join(labels), 36))
+                labels.append(segment('[', 'muted') + segment(hot, 'key') +
+                              segment(']', 'muted') + segment(cell(label, span)[len(hot)+2:]))
+            lines.append(''.join(labels))
 
-        status = ['VPN KIT '+VERSION if slot >= 14 else VERSION, '● 运行中' if self.running else '○ 未运行',
-                  '系统代理 ' + self.proxy, 'TUN ' + self.tun, MODES.get(self.mode, '—')]
-        if slot < 12:
-            status[1] = status[1][2:]
-            status[2] = '代理 ' + self.proxy
-        line(''.join(cell(v, slot) for v in status), '1;32' if self.running else '1;33')
-        line(cell('节点 ' + (self.now or '—'), slot*2-1) + ' ' +
-             cell('配置 ' + Path(self.conf).name, w-slot*2))
         if roomy:
-            line(rule, 2)
+            edge = segment('│', 'rule')
+            lines.append(segment('┌' + rule[2:] + '┐', 'rule'))
+            for text, role in [('VPN KIT', 'title'), (VERSION, 'muted')]:
+                lines.append(edge + segment(text.center(w-2), role) + edge)
+            lines.append(segment('└' + rule[2:] + '┘', 'rule'))
+
+        def pair(label, value, size, tone='text'):
+            return segment(label+' ', 'muted') + segment(cell(value, size-1-sum(map(cell_width, label))), tone)
+
+        power = '● 运行中' if self.running else '○ 未运行'
+        mode = MODES.get(self.mode, '—')
+        step = (w - 14) // 3
+        config_start = min(2*step, max(w//2, w-42))
+        if w >= 70:
+            lines.append(pair('状态', power, step, 'live' if self.running else 'warn') +
+                         pair('系统代理', self.proxy, step) + pair('TUN', self.tun, step) +
+                         pair('模式', mode, w-3*step, 'title'))
+        else:
+            lines.append(segment(power, 'live' if self.running else 'warn') + segment('  ') +
+                         pair('代理', self.proxy, 9) + pair('TUN', self.tun, 8) + pair('模式', mode, w-27))
+        lines.append(pair('节点', self.now or '—', config_start-1, 'title') + segment(' ') +
+                     pair('配置', Path(self.conf).name, w-config_start))
+        if roomy:
+            lines.append(segment(rule, 'rule'))
         buttons([('h', 'h HTTP:7890' if slot >= 15 else 'h HTTP'),
                  ('s', 's SOCKS:7891' if slot >= 15 else 's SOCKS'),
                  ('e', 'e 环境变量'), ('p', 'p 配置路径'), ('r', 'r 刷新')])
         buttons([('o', 'o 关闭' if self.running else 'o 开启'), ('m', 'm 模式'),
                  ('f', 'f 配置'), ('l', 'l 日志'), ('q', 'q 退出')])
-        tools = [('enter', '切换')] if self.page != '日志' else []
+        tools = [('enter', 'Enter 切换')] if self.page != '日志' else []
         if self.page == '节点':
             tools.append(('t', 't 测速'))
         buttons(tools + [('/', '/ 搜索'), ('c', 'c 复制'), ('esc', 'Esc 返回')])
         if roomy:
-            line(rule, 2)
+            lines.append(segment(rule, 'rule'))
         self.items = rows(self.names, self.delays if self.page == '节点' else None, self.query)
         count = len(self.items)
         self.pos = min(max(0, self.pos), max(0, count-1))
@@ -267,49 +353,63 @@ class Panel:
         self.start = max(top, self.pos//self.across-depth+1)*self.across
         end = min(count, self.start+self.size)
         span = f'{self.start+1}–{end}/{count}' if count else '0/0'
-        line(f' {self.page}  {span}   ' +
-             ('搜索  ' + self.query + '▏' if self.editing else self.query or self.group), '1;36')
+        context = '搜索  ' + self.query + '▏' if self.editing else self.query or self.group
+        legend = nodes and w >= 65 and not (self.editing or self.query)
+        lines.append(segment(self.page, 'title') +
+                     segment(cell(f'  {span}   {context}', w-4-(23 if legend else 0)), 'muted') +
+                     (segment('● 当前连接   ', 'live') + segment('› 光标位置', 'key') if legend else ''))
+        divider = segment(' │ ', 'rule')
         if header:
-            heading = '      #      延迟  节点名称' if self.delays is not None else '      #  节点名称'
-            line(' │ '.join([cell(heading, width)]*self.across), 2)
+            lines.append(divider.join([panel_node(width, self.delays is not None)]*self.across))
         for j in range(self.start, end, self.across):
             if nodes:
                 parts = []
                 for k in range(j, min(j+self.across, end)):
-                    i, n = self.items[k]
-                    parts.append(node_line(i, n, self.now, self.delays, width, k == self.pos))
+                    parts.append(panel_node(width, self.delays is not None, self.items[k],
+                                            self.now, self.delays, k == self.pos))
                     left = 1+(k-j)*(width+3)
                     for x in range(left, left+width):
                         self.hits[x, len(lines)+1] = k
-                lines.append(paint(' │ ', 2).join(parts))
+                lines.append(divider.join(parts))
             else:
                 n = self.items[j][1]
                 current = (self.page == '配置' and str(HOME/n) == self.conf) or (self.page == '模式' and n == self.mode)
                 title = MODES[n] if self.page == '模式' else n
-                line(('› ' if j == self.pos else '  ') + ('* ' if current else '  ') + title, 7 if j == self.pos else None)
+                prefix = ('› ' if j == self.pos else '  ') + ('● ' if current else '  ')
+                lines.append(segment(cell(prefix + title, w), 'live' if current else 'text', j == self.pos))
                 self.hits[0, len(lines)] = j
         if not count:
-            line(' 暂无结果' if self.running else ' 按 o 启动 VPN', 2)
+            line(' 暂无结果' if self.running else ' 按 o 启动 VPN', panel_style('muted'))
+        arrows = '↑↓←→' if self.across == 2 else '↑↓'
+        hint = (f'{arrows} 移动  Enter 确认  PgUp/PgDn 翻页  q 退出' if w >= 48 else
+                f'{arrows} 移动  Enter 确认  q 退出')
+        if self.editing:
+            hint = 'Enter 完成搜索   Esc 清除'
+        inline = w >= 70 and not (self.offer or self.job or self.message)
+        if inline:
+            lines.append(segment(rule, 'rule'))
         if self.offer and not self.job:
-            label = f'[u 更新到 {self.offer}]'
+            label = f'[u] 更新到 {self.offer}'
             for x in range(1, 1+sum(map(cell_width, label))):
                 self.hits[x, len(lines)+1] = 'u'
-            line(label+'  仅更新工具，其他键取消', 33)
+            line(label+'  仅更新工具，其他键取消', panel_style('warn'))
         elif self.message or self.job:
             line(' ' + ('测速中… 仍可浏览，q 退出' if self.job else self.message),
-                 32 if self.message.startswith('✓') else 33)
+                 panel_style('live' if self.message.startswith('✓') else 'warn'))
         else:
-            label = '[u 检查更新]'
+            label = '[u] 检查更新'
             for x in range(1, 1+sum(map(cell_width, label))):
                 self.hits[x, len(lines)+1] = 'u'
-            line(label+' '+rule, 36)
-        line(' Enter 完成搜索   Esc 清除' if self.editing else
-             (' ↑↓←→' if self.across == 2 else ' ↑↓') + ' 移动  Enter 确认  * 当前  PgUp/PgDn 翻页  q 退出', 2)
+            tail = segment(' '*(w//5-12) + hint, 'muted') if inline else segment(' '+rule[:w-13], 'rule')
+            lines.append(segment('[u]', 'key') + segment(label[3:]) + tail)
+        if not inline:
+            line(hint, panel_style('muted'))
         self.small = cols < 42 or height < 10
         if self.small:
             lines = [fit('窗口过小 · 需要 42×10 · q 退出', w)]
             self.hits.clear()
-        print('\033[H' + '\r\n'.join(s+'\033[K' for s in lines)+'\033[J', end='', flush=True)
+        base = segment('\033[K')
+        print('\033[H' + '\r\n'.join(s+base for s in lines)+segment('\033[J'), end='', flush=True)
 
     def action(self, key):
         if self.small:

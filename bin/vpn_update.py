@@ -12,7 +12,7 @@ import sys
 import tempfile
 import zipfile
 
-VERSION = 'v1.0.0'
+VERSION = 'v1.0.1'
 BIN = Path(__file__).resolve().parent
 STATE = Path.home()/'.local/state/vpn-kit'
 REPO = 'hooweiwei/vpn-kit'

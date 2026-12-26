@@ -44,45 +44,80 @@ class PanelTest(unittest.TestCase):
             with patch.object(os, 'get_terminal_size', return_value=(cols, height)), redirect_stdout(io.StringIO()) as buf:
                 panel.draw()
             lines = re.sub(r'\033\[[HKJ]', '', buf.getvalue()).splitlines()
-            self.assertLessEqual(len(lines), min(26, height))
+            self.assertLessEqual(len(lines), min(30, height))
             for line in lines:
                 self.assertEqual(ui.fit(line, cols-1), line)
             return lines
 
         lines = render()
-        self.assertIn('1–30/47', lines[7])
-        self.assertIn('SOCKS:7891', lines[3])
-        self.assertIn('VPN KIT '+ui.VERSION, lines[0])
+        self.assertIn('1–30/47', lines[11])
+        self.assertIn('SOCKS:7891', lines[7])
+        self.assertEqual(lines[1], '│' + 'VPN KIT'.center(77) + '│')
+        self.assertEqual(lines[2], '│' + ui.VERSION.center(77) + '│')
+        self.assertIn('模式 规则分流', lines[4])
+        self.assertIn('线路', lines[12])
+        self.assertIn('倍率', lines[12])
+        self.assertIn('下载专用', lines[13])
+        self.assertIn('x0.01', lines[13])
+        self.assertIn('●', lines[26])
         with patch.object(ui, 'run', return_value='v99.0.0'), patch.object(panel, 'draw'):
-            panel.action((0, 3, 25))
+            panel.action((0, 3, 30))
             self.assertEqual(panel.offer, 'v99.0.0')
             panel.action('left')
             self.assertIsNone(panel.offer)
-        self.assertEqual(panel.hits[16, 4], 's')
-        self.assertEqual(panel.hits[16, 5], 'm')
-        self.assertEqual(panel.hits[16, 6], 't')
-        panel.action((0, 52, 10))
+        self.assertEqual(panel.hits[18, 8], 's')
+        self.assertEqual(panel.hits[18, 9], 'm')
+        self.assertEqual(panel.hits[18, 10], 't')
+        wide = render(120)
+        self.assertTrue(wide[4].rstrip().endswith('模式 规则分流'))
+        self.assertEqual(panel.hits[109, 8], 'r')
+        self.assertEqual(panel.hits[109, 9], 'q')
+        self.assertEqual(panel.hits[118, 10], 'esc')
+        self.assertNotIn((119, 10), panel.hits)
+        render()
+        panel.action((0, 52, 14))
         self.assertEqual(panel.pos, 1)
         panel.action('down')
         panel.action('left')
         self.assertEqual(panel.pos, 2)
-        panel.action((65, 52, 10))
-        self.assertIn('7–36/47', render()[7])
+        panel.action((65, 52, 14))
+        self.assertIn('7–36/47', render()[11])
         panel.action('pgdn')
         render()
         panel.action('pgdn')
-        self.assertIn('19–47/47', render()[7])
+        self.assertIn('19–47/47', render()[11])
         self.assertEqual(panel.pos, 46)
-        self.assertNotIn((52, 24), panel.hits)
-        self.assertIn('33–47/47', render(79)[7])
+        self.assertNotIn((52, 28), panel.hits)
+        self.assertIn('33–47/47', render(79)[11])
         self.assertEqual(panel.across, 1)
         panel.delays = {panel.now: 10}
         render(80, 16)
         self.assertEqual(panel.size, 16)
         panel.query = 'A28'
-        self.assertIn('1–1/1', render()[7])
+        self.assertIn('1–1/1', render()[11])
         self.assertEqual(panel.across, 1)
         render(42, 10)
+        panel.query = ''
+        for cols in (42, 65, 70, 71, 80, 98, 125, 165):
+            for height in (10, 18, 19, 24, 50):
+                render(cols, height)
+
+    def test_node_styles(self):
+        name = '🇭🇰 香港 | IEPL | x1.5'
+        self.assertEqual(ui.node_fields(name), ('🇭🇰 香港', 'IEPL', 'x1.5'))
+        self.assertEqual(ui.node_fields('香港 | x2'), ('香港', '', 'x2'))
+        self.assertEqual(ui.node_fields('DIRECT'), ('DIRECT', '', ''))
+        with patch.object(sys.stdout, 'isatty', return_value=True), patch.dict(os.environ, COLORTERM='truecolor'):
+            os.environ.pop('NO_COLOR', None)
+            os.environ['TERM'] = 'xterm'
+            row = ui.panel_node(48, True, (1234, name), name, {name: 91}, True)
+            self.assertIn('48;2;35;49;59', row)
+            self.assertIn('38;2;147;200;164', row)
+            os.environ['NO_COLOR'] = '1'
+            plain = ui.panel_node(48, True, (1234, name), name, {name: 91}, True)
+            self.assertEqual(re.sub(r'\033\[[0-9;]*m', '', row), plain)
+            self.assertTrue(plain.startswith('›●1234'))
+            self.assertEqual(sum(map(ui.cell_width, plain)), 48)
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

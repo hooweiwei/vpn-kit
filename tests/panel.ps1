@@ -49,7 +49,7 @@ class PanelConsole {
   static [string[]]$Output
   static [void] Clear() {}
   static [void] SetCursorPosition([int]$x,[int]$y) {
-    if ($y -gt 25) { throw "Unexpected row $y" }
+    if ($y -gt 29) { throw "Unexpected row $y" }
     [PanelConsole]::CursorLeft = $x
   }
   static [void] Write([string]$text) {
@@ -58,20 +58,22 @@ class PanelConsole {
   }
 }
 class PanelInput {
+  static [bool]$SupportsVT
   static [int]$Step
   static [void] Stop() {}
   static [string] Read() {
-    return @('Click,50,9,0','DownArrow','LeftArrow','c','WheelDown','PageDown','PageDown','q')[[PanelInput]::Step++]
+    return @('Click,50,13,0','DownArrow','LeftArrow','c','WheelDown','PageDown','PageDown','q')[[PanelInput]::Step++]
   }
 }
 $source = Get-Content (Join-Path $dir 'vpn-ui.ps1') -Raw -Encoding UTF8
 . ([scriptblock]::Create($source.Replace('[Console]','[PanelConsole]').Replace('[VpnInput]','[PanelInput]')))
 function Initialize-PanelInput { return $true }
+$KitVersion = 'v1.0.0'
 $Conf = '/vpn/test.yaml'
 $names = @(1..47 | ForEach-Object { "香港 $_" })
 Show-Panel
 Assert-Equal $copied '香港 3'
-foreach ($range in @('1–30/47','7–36/47','19–47/47')) {
+foreach ($range in @('VPN KIT','v1.0.0','模式','规则分流','线路','倍率','1–30/47','7–36/47','19–47/47')) {
   if (-not ([PanelConsole]::Output -like "*$range*")) { throw "Missing range $range" }
 }
 Write-Host 'Grid checks passed'
