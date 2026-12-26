@@ -116,6 +116,7 @@ try {
 Write-Host ("→ 安装命令到 " + $BinDir)
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 Copy-Item (Join-Path $KitWin "vpn.ps1") (Join-Path $BinDir "vpn.ps1") -Force
+Copy-Item (Join-Path $KitWin "vpn-update.ps1") (Join-Path $BinDir "vpn-update.ps1") -Force
 Copy-Item (Join-Path $KitWin "vpn-ui.ps1") (Join-Path $BinDir "vpn-ui.ps1") -Force
 Copy-Item (Join-Path $KitWin "vpn-assets.ps1") (Join-Path $BinDir "vpn-assets.ps1") -Force
 Copy-Item (Join-Path $KitWin "vpn-assets.ps1") (Join-Path $InstallDir "vpn-assets.ps1") -Force

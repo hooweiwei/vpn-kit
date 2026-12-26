@@ -1,0 +1,42 @@
+name: Publish VPN Kit
+on:
+  push:
+    tags: ['v*.*.*']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          test "$(bin/vpn _kit-version)" = "$GITHUB_REF_NAME"
+          python3 -B -m unittest discover -s tests -v
+  publish:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test PowerShell scripts
+        run: |
+          pwsh -NoProfile -File tests/panel.ps1
+          pwsh -NoProfile -File tests/update.ps1
+          USERPROFILE="$HOME" pwsh -NoProfile -Command '. ./windows/vpn-update.ps1; if ($KitVersion -cne $env:GITHUB_REF_NAME) { exit 1 }'
+      - name: Publish tested tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ $GITHUB_REF_NAME =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          asset="vpn-kit-$GITHUB_REF_NAME.zip"
+          git archive --format=zip -o "$asset" HEAD
+          sha256sum "$asset" > "$asset.sha256"
+          gh release create "$GITHUB_REF_NAME" "$asset" "$asset.sha256" --verify-tag \
+            --title "VPN Kit $GITHUB_REF_NAME" --notes-file RELEASE.md

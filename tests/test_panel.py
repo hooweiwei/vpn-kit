@@ -52,6 +52,12 @@ class PanelTest(unittest.TestCase):
         lines = render()
         self.assertIn('1–30/47', lines[7])
         self.assertIn('SOCKS:7891', lines[3])
+        self.assertIn('VPN KIT '+ui.VERSION, lines[0])
+        with patch.object(ui, 'run', return_value='v99.0.0'), patch.object(panel, 'draw'):
+            panel.action((0, 3, 25))
+            self.assertEqual(panel.offer, 'v99.0.0')
+            panel.action('left')
+            self.assertIsNone(panel.offer)
         self.assertEqual(panel.hits[16, 4], 's')
         self.assertEqual(panel.hits[16, 5], 'm')
         self.assertEqual(panel.hits[16, 6], 't')
@@ -82,7 +88,7 @@ class PanelTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        for name in ['vpn', 'vpn-assets', 'vpn_ui.py', 'vpnping']:
+        for name in ['vpn', 'vpn-assets', 'vpn_ui.py', 'vpn_update.py', 'vpnping']:
             shutil.copy(BIN/name, self.root/name)
         self.env = dict(os.environ, HOME=temp.name, PATH=temp.name+':/usr/bin:/bin',
                         VPN_SERVICE='test', TERM='xterm-256color', PYTHONDONTWRITEBYTECODE='1')

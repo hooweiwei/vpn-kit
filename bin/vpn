@@ -326,7 +326,7 @@ cmd_check_update() {
   if ver_newer "$tag" "$cur"; then
     echo "当前内核: $cur"
     echo "最新版本: $tag"
-    echo "→ 有新版本，执行 vpn upgrade 更新"
+    echo "→ 有新版本，执行 vpn upgrade core 更新"
     return 0
   fi
   echo "✓ 已是最新: $cur"
@@ -372,7 +372,7 @@ cmd_uninstall() {
     echo "  • 开机自启  /Library/LaunchDaemons/com.vpn.mihomo.plist"
     echo "  • root 助手 ${ROOT_HELPER} 与 /etc/sudoers.d/vpn"
     echo "  • 配置目录  ${CONF_DIR}（配置、节点缓存、Geo 数据、日志）"
-    echo "  • 命令脚本  ~/.local/bin/{vpn,vpn-root,vpncfg,vpnping,vpn-assets}"
+    echo "  • 命令脚本  ~/.local/bin/{vpn,vpn-root,vpncfg,vpnping,vpn-assets,vpn_ui.py,vpn_update.py}"
     echo
     printf "确认全部删除？输入 yes 继续: "
     read -r ans
@@ -405,7 +405,7 @@ cmd_uninstall() {
 
   echo "→ 移除命令脚本"
   rm -f "$HOME/.local/bin/vpn" "$HOME/.local/bin/vpn-root" \
-        "$HOME/.local/bin/vpncfg" "$HOME/.local/bin/vpnping" "$HOME/.local/bin/vpn_ui.py" "$HOME/.local/bin/vpn-assets" || die "无法删除命令脚本"
+        "$HOME/.local/bin/vpncfg" "$HOME/.local/bin/vpnping" "$HOME/.local/bin/vpn_ui.py" "$HOME/.local/bin/vpn_update.py" "$HOME/.local/bin/vpn-assets" || die "无法删除命令脚本"
 
   echo "✓ 已全部卸载（内核 / 自启 / sudoers / 配置 / 命令）"
 }
@@ -461,9 +461,11 @@ TUN 模式
   reload        改完 yaml 后重载
   log [行数]    看日志，默认 30 行
 
-内核更新
-  check-update  检查 mihomo 内核是否有新版本（别名 check）
-  upgrade       下载并安装最新内核，自动重启（别名 update，旧版备份为 mihomo.bak）
+版本与更新
+  version       查看 VPN Kit 和 mihomo 版本
+  check-update  检查工具和内核更新（别名 check）
+  upgrade       更新工具和内核（别名 update），可指定 kit 或 core
+  rollback      恢复上一次工具备份，不影响内核
 
 卸载
   uninstall     卸载全部：内核 + 开机自启 + sudoers + 配置目录 + 命令脚本
@@ -485,6 +487,8 @@ TUN 模式
 EOF
 }
 
+kit() { python3 -B "$KIT_BIN/vpn_update.py" "$@"; }
+
 case "${1:-status}" in
   on|start)    cmd_on ;;
   off|stop)    cmd_off ;;
@@ -501,8 +505,17 @@ case "${1:-status}" in
   ping|delay)  shift; cmd_ping "$@" ;;
   best)        cmd_best ;;
   log)         tail -n "${2:-30}" "$LOG" 2>/dev/null || echo "(无日志)" ;;
-  check-update|check) cmd_check_update ;;
-  upgrade|update)     cmd_upgrade ;;
+  _kit-version) kit version ;;
+  version) echo "VPN Kit $(kit version)"; echo "mihomo $(kernel_ver)" ;;
+  check-update|check) result=0; kit check || result=1; cmd_check_update || result=1; exit "$result" ;;
+  rollback) kit rollback ;;
+  upgrade|update)
+    case "${2:-all}" in
+      kit) kit upgrade ;;
+      core) cmd_upgrade ;;
+      all) kit upgrade && cmd_upgrade ;;
+      *) die "用法: vpn upgrade [kit|core]" ;;
+    esac ;;
   uninstall|purge)    shift; cmd_uninstall "$@" ;;
   help|-h|--help) cmd_help ;;
   *) echo "未知命令: $1" >&2; cmd_help; exit 1 ;;

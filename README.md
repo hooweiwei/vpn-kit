@@ -26,7 +26,7 @@ Windows 上提供同款命令的 PowerShell 实现，配置文件 `config.yaml` 
 - **模式切换**：`rule` / `global` / `direct`，写回 YAML 持久化
 - **多配置**：`vpn use <配置>` 热切换不同订阅/配置
 - **开机自启**：LaunchDaemon 拉起内核并设好系统代理
-- **内核自更新**：`vpn check-update` 检查新版、`vpn upgrade` 一键升级（自动识别 Intel / Apple Silicon）
+- **按需更新**：`vpn check-update` 检查工具和内核，`vpn upgrade kit` 仅更新工具
 - **一键卸载**：`vpn uninstall` 清掉内核、自启、sudoers、配置、命令
 - **自动适配**：网络服务名（Wi-Fi / 有线 / 雷雳）与节点选择组自动探测，不写死
 
@@ -40,6 +40,7 @@ vpn-kit/
 │   ├── vpn-root                   # root 助手：启停内核 + 设/清系统代理 + 安装内核
 │   ├── vpn-assets                 # 内核和 GeoIP 数据的下载及校验
 │   ├── vpncfg                     # 读写 YAML 里的 mode / tun
+│   ├── vpn_update.py              # 工具更新和回滚
 │   ├── vpn_ui.py                  # 状态展示、剪贴板和交互控制台
 │   └── vpnping                    # 节点测速（vpn ping / vpn best 调用）
 ├── launchd/
@@ -49,6 +50,7 @@ vpn-kit/
 ├── windows/                       # Windows 版（PowerShell）
 │   ├── install.ps1                # 安装脚本（自动提权 + 下载内核 + 计划任务）
 │   ├── vpn.ps1                    # 主命令（同款命令）
+│   ├── vpn-update.ps1             # Windows 工具更新和回滚
 │   ├── vpn-ui.ps1                 # Windows 控制台与剪贴板
 │   ├── vpn-root.ps1               # 提权助手（计划任务 vpn-root 调用）
 │   ├── vpn-assets.ps1             # 内核和 GeoIP 数据的下载及校验
@@ -86,7 +88,7 @@ bash install.sh
 安装脚本会：
 
 1. 从 [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo/releases) 下载最新内核（可用 `--kernel <本地二进制>` 跳过下载）
-2. 把 `vpn` / `vpn-root` / `vpncfg` / `vpnping` / `vpn_ui.py` / `vpn-assets` 装到 `~/.local/bin`
+2. 把 `vpn` / `vpn-root` / `vpncfg` / `vpnping` / `vpn_ui.py` / `vpn_update.py` / `vpn-assets` 装到 `~/.local/bin`
 3. 在 `~/.config/vpn/` 准备并校验 MMDB 格式的 GeoIP 数据（默认 `geoip.metadb`），没有配置时放示例 `config.yaml`
 4. 装 root 助手 `/usr/local/bin/vpn-root` 与 `/etc/sudoers.d/vpn`（仅允许当前用户免密调用这一个命令）
 5. 装内核到 `/Library/PrivilegedHelperTools/mihomo`（root:wheel 755）
@@ -175,6 +177,21 @@ vpn reload        # 热重载
 vpn restart       # 或重启内核
 ```
 
+## 版本与更新
+
+**首次从旧版迁移**（没有 `vpn version` 的版本）请先备份 `~/.config/vpn`，从 [GitHub Releases](https://github.com/hooweiwei/vpn-kit/releases/latest) 下载 `vpn-kit-v*.zip`，解压到新目录，进入包含 install.sh 的目录。macOS 执行 `bash install.sh`，Windows 执行 `powershell -ExecutionPolicy Bypass -File .\windows\install.ps1`。无需卸载，已有 config.yaml 会保留。覆盖安装会重装并启动内核，网络可能短暂中断。用 `vpn version` 确认安装。
+
+| 命令 | 作用 |
+|---|---|
+| `vpn version` | 显示 VPN Kit 和 mihomo 版本 |
+| `vpn check-update` | 手动检查工具和内核更新 |
+| `vpn upgrade kit` | 更新用户目录下的命令和控制台，无需重启 VPN |
+| `vpn upgrade core` | 仅升级 mihomo，运行中的内核会重启 |
+| `vpn upgrade` | 先更新工具，再升级内核。两步独立，内核失败时工具保持新版 |
+| `vpn rollback` | 恢复上次工具更新前的备份，不改变内核或配置 |
+
+控制台按 `u` 检查工具更新，显示新版本后再按 `u` 确认，完成后重新打开控制台。不会后台轮询。工具更新从 GitHub 正式 Release 下载，校验 SHA-256 后仅替换 `~/.local/bin` 中指定的工具文件。替换或验证失败时尝试恢复，工具快照保存在 `~/.local/state/vpn-kit`。首次安装尚无回退版本。系统级助手和自启任务如需更新，请按迁移流程覆盖安装。
+
 ## 交互控制台
 
 直接运行 `vpn` 查看状态，`vpn status -v` 查看 PID、内存和完整配置路径。运行 `vpn ui` 打开控制台，按 `q` 退出后保持当前 VPN 状态。控制台只在打开时运行，沿用 macOS 的 Python 3 标准库和 Windows 自带的 PowerShell。
@@ -226,9 +243,11 @@ vpn restart       # 或重启内核
   vpn reload
   vpn log [行数]
 
-内核更新与卸载
+版本、更新与卸载
+  vpn version
   vpn check-update | check
-  vpn upgrade | update
+  vpn upgrade [kit|core] | update
+  vpn rollback
   vpn uninstall [-y]
 
 帮助
@@ -263,7 +282,7 @@ vpn uninstall        # 列出将删除的内容，输入 yes 确认
 vpn uninstall -y     # 跳过确认
 ```
 
-会删除：内核（含 `.bak`）、LaunchDaemon、`/usr/local/bin/vpn-root`、`/etc/sudoers.d/vpn`、`~/.config/vpn`、`~/.local/bin/{vpn,vpn-root,vpncfg,vpnping,vpn-assets,vpn_ui.py}`。
+会删除：内核（含 `.bak`）、LaunchDaemon、`/usr/local/bin/vpn-root`、`/etc/sudoers.d/vpn`、`~/.config/vpn`、`~/.local/bin/{vpn,vpn-root,vpncfg,vpnping,vpn-assets,vpn_ui.py,vpn_update.py}`。
 
 ## 常见问题
 

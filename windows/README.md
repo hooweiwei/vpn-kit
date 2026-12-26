@@ -42,6 +42,8 @@ vpn off
 
 ## 命令
 
+旧版用户请参阅[版本与更新](../README.md#版本与更新)。
+
 输入 `vpn ui` 打开[交互控制台](../README.md#交互控制台)，按 `q` 退出。首次打开时 PowerShell 按需加载 Windows 控制台输入接口。若当前终端不支持鼠标或策略限制 `Add-Type`，可使用键盘。复制功能使用 `Set-Clipboard`，`vpn copy env` 生成 PowerShell 命令。
 
 ```
@@ -54,7 +56,10 @@ vpn tun on|off
 vpn node [序号|名称]
 vpn ping [关键词] | best
 vpn configs | use <配置> | reload | log [行数]
-vpn check-update | upgrade
+vpn version
+vpn check-update
+vpn upgrade [kit|core]
+vpn rollback
 vpn uninstall [-y]
 vpn help
 ```

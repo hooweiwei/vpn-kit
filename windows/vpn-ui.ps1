@@ -47,8 +47,8 @@ function Get-PanelState {
 
 function Show-VpnStatus {
   $state = Get-PanelState
-  if ($state.Running) { Write-Tone "  VPN KIT   ● 内核运行中" Green }
-  else { Write-Tone "  VPN KIT   ○ 内核未运行" Yellow }
+  if ($state.Running) { Write-Tone "  VPN KIT $KitVersion   ● 内核运行中" Green }
+  else { Write-Tone "  VPN KIT $KitVersion   ○ 内核未运行" Yellow }
   Write-Host "  系统代理  $($state.Proxy)    TUN  $($state.Tun)"
   Write-Host "  配置      $(Split-Path $Conf -Leaf)"
   if ($state.Error) { Write-Tone $state.Error Yellow }
@@ -208,6 +208,7 @@ function Show-Panel {
   $delays = $null
   $pos = [Math]::Max(0, [array]::IndexOf($state.Names, $state.Now))
   $start = 0
+  $offer = $null
   $previousBottom = 0
   $load = $true
   try {
@@ -258,7 +259,8 @@ function Show-Panel {
         $proxyLabel = if ($slot -lt 13) { '代理' } else { '系统代理' }
         $proxyValue = switch ($state.Proxy) { 'Yes' { '开' } 'No' { '关' } default { '?' } }
         $modeLabel = switch ($state.Mode) { 'rule' { '规则分流' } 'global' { '全局代理' } 'direct' { '全部直连' } default { '?' } }
-        $status = @('VPN KIT', $power, "$proxyLabel $proxyValue", "TUN $($state.Tun)", $modeLabel)
+        $title = if ($slot -ge 14) { "VPN KIT $KitVersion" } else { $KitVersion }
+        $status = @($title, $power, "$proxyLabel $proxyValue", "TUN $($state.Tun)", $modeLabel)
         Write-PanelLine 0 ''
         for ($i=0; $i -lt 5; $i++) {
           Write-PanelCell ($i*$slot) 0 $slot $status[$i] $(if ($state.Running) { 'Green' } else { 'Yellow' })
@@ -319,7 +321,11 @@ function Show-Panel {
         $footer = $first+$visibleRows
         if ($pending) { Write-PanelLine $footer ' 测速中… 仍可浏览，q 退出' Yellow }
         elseif ($message) { Write-PanelLine $footer " $message" Yellow }
-        else { Write-PanelLine $footer $rule DarkGray }
+        else {
+          $caption = if ($offer) { "u 更新到 $offer" } else { 'u 检查更新' }
+          Write-PanelLine $footer "[$caption]" Cyan
+          for ($i=0; $i -lt $caption.Length+6; $i++) { $hits["$i,$footer"] = 'u' }
+        }
         $arrows = if ($across -eq 2) { '↑↓←→' } else { '↑↓' }
         Write-PanelLine ($footer+1) $(if ($editing) { ' Enter 完成搜索   Esc 清除' } else { " $arrows 移动  Enter 确认  * 当前  PgUp/PgDn 翻页  q 退出" })
         for ($i=$footer+2; $i -lt $previousBottom -and $i -lt $height; $i++) { Write-PanelLine $i '' }
@@ -372,7 +378,19 @@ function Show-Panel {
         }
         $message = ''
         $action = $null
+        $expected = $offer
+        $offer = $null
         switch ($key) {
+          'u' {
+            if ($pending) { continue }
+            Write-PanelLine $footer '正在访问 GitHub…' Yellow
+            if ($expected) { $message = [string](Update-Kit upgrade $expected 6>&1) }
+            else {
+              $latest = Get-KitRelease
+              if (Compare-Version $latest.Tag $KitVersion) { $offer = $latest.Tag }
+              else { $message = "✓ VPN Kit 已是最新 $KitVersion" }
+            }
+          }
           'DownArrow' { $pos += $across }
           'UpArrow' { $pos -= $across }
           'LeftArrow' { $pos -= $pos % $across }

@@ -14,6 +14,9 @@ import tty
 import unicodedata
 import urllib.request
 
+sys.dont_write_bytecode = True
+from vpn_update import VERSION, version
+
 BIN = Path(__file__).resolve().parent
 HOME = Path.home() / '.config/vpn'
 HTTP = 'http://127.0.0.1:7890'
@@ -130,7 +133,7 @@ def copy_value(kind, conf, node):
 
 
 def status(conf, pid, proxy):
-    print(paint('  VPN KIT', '1;36'), paint(' ● 内核运行中' if pid else ' ○ 内核未运行', 32 if pid else 33))
+    print(paint('  VPN KIT '+VERSION, '1;36'), paint(' ● 内核运行中' if pid else ' ○ 内核未运行', 32 if pid else 33))
     print('  系统代理  ' + {'Yes': '开启', 'No': '关闭'}.get(proxy, '未知'))
     print('  配置      ' + clean(Path(conf).name))
     if pid:
@@ -158,6 +161,7 @@ def status(conf, pid, proxy):
 
 class Panel:
     def __init__(self):
+        self.offer = None
         self.page = '节点'
         self.query = self.message = ''
         self.editing = False
@@ -226,7 +230,7 @@ class Panel:
                 labels.append(cell(label, slot))
             lines.append(paint(''.join(labels), 36))
 
-        status = ['VPN KIT', '● 运行中' if self.running else '○ 未运行',
+        status = ['VPN KIT '+VERSION if slot >= 14 else VERSION, '● 运行中' if self.running else '○ 未运行',
                   '系统代理 ' + self.proxy, 'TUN ' + self.tun, MODES.get(self.mode, '—')]
         if slot < 12:
             status[1] = status[1][2:]
@@ -286,11 +290,19 @@ class Panel:
                 self.hits[0, len(lines)] = j
         if not count:
             line(' 暂无结果' if self.running else ' 按 o 启动 VPN', 2)
-        if self.message or self.job:
+        if self.offer and not self.job:
+            label = f'[u 更新到 {self.offer}]'
+            for x in range(1, 1+sum(map(cell_width, label))):
+                self.hits[x, len(lines)+1] = 'u'
+            line(label+'  仅更新工具，其他键取消', 33)
+        elif self.message or self.job:
             line(' ' + ('测速中… 仍可浏览，q 退出' if self.job else self.message),
                  32 if self.message.startswith('✓') else 33)
         else:
-            line(rule, 2)
+            label = '[u 检查更新]'
+            for x in range(1, 1+sum(map(cell_width, label))):
+                self.hits[x, len(lines)+1] = 'u'
+            line(label+' '+rule, 36)
         line(' Enter 完成搜索   Esc 清除' if self.editing else
              (' ↑↓←→' if self.across == 2 else ' ↑↓') + ' 移动  Enter 确认  * 当前  PgUp/PgDn 翻页  q 退出', 2)
         self.small = cols < 42 or height < 10
@@ -321,6 +333,7 @@ class Panel:
                 if last != target or time.monotonic()-when > .4:
                     return
                 key = 'enter'
+        offer, self.offer = self.offer, None
         if self.editing:
             if key == 'esc':
                 self.query, self.editing = '', False
@@ -360,6 +373,18 @@ class Panel:
                 self.message = copy_value(kind, self.conf, self.now)
         elif self.job:
             return
+        elif key == 'u':
+            self.message = '更新工具中…' if offer else '检查工具更新中…'
+            self.draw()
+            updater = BIN/'vpn_update.py'
+            if offer:
+                self.message = run(sys.executable, updater, 'upgrade', offer).strip()
+            else:
+                tag = run(sys.executable, updater, 'probe').strip()
+                if version(tag) > version(VERSION):
+                    self.offer = tag
+                else:
+                    self.message = '✓ VPN Kit 已是最新 '+VERSION
         elif key == 't' and (not self.group or self.page != '节点'):
             self.message = '请先在节点页选择可用的节点组'
         elif key == 't':

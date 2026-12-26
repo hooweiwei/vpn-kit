@@ -382,7 +382,7 @@ function Cmd-CheckUpdate {
   if (Compare-Version $latest.tag $cur) {
     Write-Host ("当前内核: " + $cur)
     Write-Host ("最新版本: " + $latest.tag)
-    Write-Host "→ 有新版本，执行 vpn upgrade 更新"
+    Write-Host "→ 有新版本，执行 vpn upgrade core 更新"
   } else {
     Write-Host ("✓ 已是最新: " + $cur)
   }
@@ -492,7 +492,7 @@ function Cmd-Uninstall {
   Remove-Item $ConfDir -Recurse -Force -ErrorAction SilentlyContinue
   Write-Host "→ 移除命令脚本"
   $bin = Join-Path $env:USERPROFILE ".local\bin"
-  Remove-Item (Join-Path $bin "vpn.ps1"), (Join-Path $bin "vpn.cmd"), (Join-Path $bin "vpn-root.ps1"), (Join-Path $bin "vpn-assets.ps1"), (Join-Path $bin "vpn-ui.ps1") -Force -ErrorAction SilentlyContinue
+  Remove-Item (Join-Path $bin "vpn.ps1"), (Join-Path $bin "vpn.cmd"), (Join-Path $bin "vpn-root.ps1"), (Join-Path $bin "vpn-assets.ps1"), (Join-Path $bin "vpn-update.ps1"), (Join-Path $bin "vpn-ui.ps1") -Force -ErrorAction SilentlyContinue
   Write-Host "✓ 已全部卸载（内核 / 计划任务 / 配置 / 命令）"
 }
 
@@ -536,9 +536,11 @@ TUN 模式
   reload        改完 yaml 后重载
   log [行数]    看日志，默认 30 行
 
-内核更新
-  check-update  检查 mihomo 内核是否有新版本（别名 check）
-  upgrade       下载并安装最新内核，自动重启（别名 update）
+版本与更新
+  version       查看 VPN Kit 和 mihomo 版本
+  check-update  检查工具和内核更新（别名 check）
+  upgrade       更新工具和内核（别名 update），可指定 kit 或 core
+  rollback      恢复上一次工具备份，不影响内核
 
 卸载
   uninstall     卸载全部（加 -y 跳过确认）
@@ -559,6 +561,7 @@ TUN 模式
   }
 }
 
+. (Join-Path $PSScriptRoot "vpn-update.ps1")
 . (Join-Path $PSScriptRoot "vpn-ui.ps1")
 # ---- 分发 ----
 switch ($Command.ToLower()) {
@@ -582,10 +585,21 @@ switch ($Command.ToLower()) {
   "delay"    { Cmd-Ping }
   "best"     { Cmd-Best }
   "log"      { Cmd-Log }
-  "check-update" { Cmd-CheckUpdate }
-  "check"        { Cmd-CheckUpdate }
-  "upgrade"      { Cmd-Upgrade }
-  "update"       { Cmd-Upgrade }
+  "_kit-version" { $KitVersion }
+  "version" { Write-Host "VPN Kit $KitVersion"; Write-Host "mihomo $(Get-KernelVer)" }
+  "rollback" { Update-Kit rollback }
+  { $_ -in @('check-update','check') } {
+    $failure = $null
+    try { Update-Kit check } catch { $failure = $_; Write-Host "VPN Kit 检查失败 $_" }
+    Cmd-CheckUpdate
+    if ($failure) { exit 1 }
+  }
+  { $_ -in @('upgrade','update') } {
+    $target = Get-ArgString
+    if ($target -notin @('','kit','core')) { Die '用法: vpn upgrade [kit|core]' }
+    if ($target -ne 'core') { Update-Kit upgrade }
+    if ($target -ne 'kit') { Cmd-Upgrade }
+  }
   "uninstall"    { Cmd-Uninstall }
   "purge"        { Cmd-Uninstall }
   "help"         { Cmd-Help }
