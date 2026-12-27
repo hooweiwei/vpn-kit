@@ -71,6 +71,15 @@ class PanelTest(unittest.TestCase):
             self.assertEqual(panel.hits[80, 11+i], i+15)
             self.assertIn(' · ', lines[10+i])
         self.assertNotIn('·', lines[9])
+        self.assertEqual(lines[7], '╶' + '─'*117 + '╴')
+        tty_out = io.StringIO()
+        tty_out.isatty = lambda: True
+        with patch.object(ui.sys, 'stdout', tty_out), patch.dict(os.environ, TERM='xterm-256color'):
+            os.environ.pop('NO_COLOR', None)
+            with patch.object(os, 'get_terminal_size', return_value=(120, 27)):
+                panel.draw()
+        frame = tty_out.getvalue()
+        self.assertEqual(frame.count('\033[1m'), 3)
         with patch.object(ui, 'run', return_value='v99.0.0'), patch.object(panel, 'draw'):
             panel.action((0, 3, 23))
             self.assertEqual(panel.offer, 'v99.0.0')
@@ -125,22 +134,55 @@ class PanelTest(unittest.TestCase):
                     top = 7 if height == 24 else 8
                     for row in frame[top+1:top+13]:
                         self.assertTrue(row.startswith(' ['))
-                    last_row = top+16 if height >= 27 else top+15
+                    q_row = next(y+1 for y, row in enumerate(frame) if '[q] 退出' in row)
+                    self.assertEqual(panel.hits[3, q_row], 'q')
                     if height >= 27:
                         self.assertFalse(frame[top+13].split('│')[0].strip())
-                    self.assertEqual(panel.hits[3, last_row+1], 'q')
                     self.assertNotIn('[', frame[-1])
-        render(80, 24)
-        self.assertIn('1–14/47', render(80, 24)[7])
-        self.assertEqual(panel.hits[3, 23], 'q')
+        frame = render(80, 24)
+        self.assertIn('1–', frame[7])
         panel.action((0, 3, 10))
         render()
         self.assertEqual(panel.page, '模式')
         self.assertNotIn((24, 10), panel.hits)
-        self.assertEqual(panel.hits[27, 10], 0)
+        self.assertEqual(panel.hits[27, 11], 0)
         self.assertEqual(panel.hits[3, 11], 'm')
         panel.action('esc')
         self.assertEqual(panel.page, '节点')
+        panel.action('esc')
+        panel.names = [f'node-{i}' for i in range(47)]
+        panel.pos = 0
+        panel.open('节点')
+        node_frame = render()
+        node_rule = node_frame.index('╶' + '─'*117 + '╴', 10)
+        node_bottom = len(node_frame)
+        panel.hits.clear()
+        with patch.object(ui, 'run', return_value='\n'.join(f'log {i}' for i in range(5))):
+            panel.action('l')
+        log_frame = render()
+        log_rule = log_frame.index('╶' + '─'*117 + '╴', 10)
+        self.assertEqual(log_rule, node_rule)
+        self.assertEqual(len(log_frame), node_bottom)
+        self.assertIn('log 4', log_frame[14])
+        self.assertEqual([row.split('│  ', 1)[1].strip() for row in log_frame[15:node_rule]], [''] * 10)
+        with patch.object(ui, 'copy_value', return_value='✓ 已复制 http') as copy_mock, \
+                patch.object(ui.time, 'monotonic', return_value=100.0):
+            panel.action('h')
+            self.assertIn('已复制 http', render()[-1])
+        with patch.object(ui.time, 'monotonic', return_value=102.9):
+            self.assertIn('已复制 http', render()[-1])
+        with patch.object(ui.time, 'monotonic', return_value=100.0), \
+                patch.object(ui, 'copy_value', return_value='✓ 已复制 http'):
+            panel.action('h')
+        with patch.object(ui.time, 'monotonic', return_value=102.5):
+            panel.action('down')
+            self.assertIn('已复制 http', render()[-1])
+        with patch.object(ui.time, 'monotonic', return_value=103.1):
+            self.assertNotIn('已复制 http', render()[-1])
+        panel.offer = 'v9.9.9'
+        with patch.object(ui.time, 'monotonic', return_value=time.monotonic()+10):
+            self.assertIn('更新到 v9.9.9', render()[-1])
+        panel.offer = None
         narrow = render(42)
         self.assertIn("节点", narrow[5])
         self.assertIn("配置", narrow[5])

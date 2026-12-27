@@ -215,6 +215,7 @@ class Panel:
         self.offer = None
         self.page = '节点'
         self.query = self.message = ''
+        self.message_at = 0.0
         self.editing = False
         self.pos = self.start = 0
         self.click = (None, 0)
@@ -233,13 +234,17 @@ class Panel:
                 self.tun = '开' if cfg.get('tun', {}).get('enable') else '关'
                 self.group, self.data = group_data()
             except (ValueError, OSError, KeyError):
-                self.message = '无法读取控制接口 · r 重试'
+                self.notify('无法读取控制接口 · r 重试')
         self.now = self.data.get('now', '')
         previous = getattr(self, 'snapshot', None)
         self.snapshot = (self.conf, self.group, self.data.get('all', []))
         if previous != self.snapshot or not pid:
             self.delays = None
         self.open('节点')
+
+    def notify(self, text):
+        self.message = text
+        self.message_at = time.monotonic()
 
     def open(self, page):
         self.page, self.query, self.editing = page, '', False
@@ -264,6 +269,7 @@ class Panel:
         lines = []
         roomy = height >= 19
         rule = '─' * w
+        bar = segment('╶' + '─'*(w-2) + '╴', 'rule')
         # Reserve the last column for [Esc] 返回 instead of a full fifth.
         slot = max(8, w // 5, (w - 11) // 4)
 
@@ -305,13 +311,13 @@ class Panel:
                 lines.append(segment(' '+cell(label, 10), 'muted') +
                              segment(cell(value, sidebar-11), tone) +
                              segment(cell(detail, 7), 'muted') +
-                             segment(cell(content, w-sidebar-7), 'text' if detail == '配置' else 'title'))
+                             segment(cell(content, w-sidebar-7), 'text'))
 
             status('状态', power, '模式', mode, 'live' if self.running else 'warn')
             status('系统代理', self.proxy, '节点', self.now or '—')
             status('TUN', self.tun, '配置', Path(self.conf).name)
             if height > 24:
-                lines.append(segment(rule, 'rule'))
+                lines.append(bar)
         else:
             # Leave extra room for node and config names, with a one-cell gutter.
             first = max(14, w // 4)
@@ -319,11 +325,11 @@ class Panel:
             last = w-first-middle
             lines.append(pair('状态', power, first, 'live' if self.running else 'warn') +
                          pair('系统代理', self.proxy, middle) + pair('TUN', self.tun, last))
-            lines.append(pair('模式', mode, first, 'title') +
-                         pair('节点', self.now or '—', middle-1, 'title') + segment(' ') +
+            lines.append(pair('模式', mode, first) +
+                         pair('节点', self.now or '—', middle-1) + segment(' ') +
                          pair('配置', Path(self.conf).name, last))
             if roomy:
-                lines.append(segment(rule, 'rule'))
+                lines.append(bar)
             buttons([('h', 'h HTTP:7890' if slot >= 15 else 'h HTTP'),
                      ('s', 's SOCKS:7891' if slot >= 15 else 's SOCKS'),
                      ('e', 'e 环境变量'), ('p', 'p 配置路径'), ('r', 'r 刷新')])
@@ -334,7 +340,7 @@ class Panel:
                 tools.append(('t', 't 测速'))
             buttons(tools + [('/', '/ 搜索'), ('c', 'c 复制'), ('esc', 'Esc 返回')])
             if roomy:
-                lines.append(segment(rule, 'rule'))
+                lines.append(bar)
         body = len(lines)
         content_width = w-sidebar
         self.items = rows(self.names, self.delays if self.page == '节点' else None, self.query)
@@ -343,8 +349,8 @@ class Panel:
         nodes = self.page == '节点'
         header = roomy and nodes
         short = sidebar and height < 26
-        capacity = max(1, height-body-1-int(header)-(1 if short else 2))
-        depth = min(15, capacity) if nodes else capacity
+        capacity = max(1, height-body-3-int(roomy))
+        depth = min(15, capacity)
         self.across = 2 if nodes and content_width >= 79 and count > depth else 1
         width = (content_width-3)//2 if self.across == 2 else content_width
         self.size = depth*self.across
@@ -361,26 +367,35 @@ class Panel:
         divider = segment(' · ', 'rule')
         if header:
             lines.append((' '*3).join([panel_node(width, self.delays is not None)]*self.across))
-        for j in range(self.start, min(end, self.start+depth)):
+        elif roomy:
+            lines.append('')
+        for row in range(depth):
+            top = self.start + row
             if nodes:
                 parts = []
-                for k in range(j, end, depth):
-                    parts.append(panel_node(width, self.delays is not None, self.items[k],
-                                            self.now, self.delays, k == self.pos))
-                    left = sidebar+1+(k-j)//depth*(width+3)
-                    for x in range(left, left+width):
-                        self.hits[x, len(lines)+1] = k
-                lines.append(divider.join(parts))
-            else:
-                n = self.items[j][1]
+                for col in range(self.across):
+                    k = top + col*depth
+                    if k < end:
+                        parts.append(panel_node(width, self.delays is not None, self.items[k],
+                                                self.now, self.delays, k == self.pos))
+                        left = sidebar+1+col*(width+3)
+                        for x in range(left, left+width):
+                            self.hits[x, len(lines)+1] = k
+                    else:
+                        parts.append('')
+                lines.append(divider.join(parts) if parts[-1] else parts[0])
+            elif top < end:
+                n = self.items[top][1]
                 current = (self.page == '配置' and str(HOME/n) == self.conf) or (self.page == '模式' and n == self.mode)
                 title = MODES[n] if self.page == '模式' else n
-                prefix = ('› ' if j == self.pos else '  ') + ('● ' if current else '  ')
-                lines.append(segment(cell(prefix + title, width), 'live' if current else 'text', j == self.pos))
+                prefix = ('› ' if top == self.pos else '  ') + ('● ' if current else '  ')
+                lines.append(segment(cell(prefix + title, width), 'live' if current else 'text', top == self.pos))
                 for x in range(sidebar+1, sidebar+width+1):
-                    self.hits[x, len(lines)] = j
+                    self.hits[x, len(lines)] = top
+            else:
+                lines.append('')
         if not count:
-            line(' 暂无结果' if self.running else ' 按 o 启动 VPN', panel_style('muted'))
+            lines[body+1+int(header)] = segment(' 暂无结果' if self.running else ' 按 o 启动 VPN', 'muted')
         if sidebar:
             menu = [
                 None, ('o', '关闭代理' if self.running else '开启代理'), ('m', '切换模式'),
@@ -390,10 +405,13 @@ class Panel:
                 ('u', '确认更新' if self.offer else '检查更新'),
                 ('Esc', '清除' if self.query else '返回'), ('q', '退出'),
             ]
-            footer_rows = 1 if short else 2
-            if len(menu)+footer_rows+1 <= height-body:
-                menu.insert(len(menu)-3, None)
-            menu = menu[:max(0, height-body-footer_rows)]
+            footer_rows = 2
+            avail = max(0, height-body-footer_rows)
+            head, tail = menu[:1], menu[-3:]
+            middle = [entry for entry in menu[1:-3] if entry is not None]
+            spare = max(0, avail-len(head)-len(middle)-len(tail))
+            menu = head + middle[:max(0, avail-len(head)-len(tail)-spare)] + [None]*min(spare, 1) + tail
+            menu = menu[:avail]
             lines.extend([''] * (body+len(menu)-len(lines)))
             for y in range(body, len(lines)):
                 entry = menu[y-body] if y-body < len(menu) else None
@@ -414,31 +432,35 @@ class Panel:
         hint = f'{arrows} 移动    Enter 确认    PgUp/PgDn 翻页'
         if self.editing:
             hint = 'Enter 完成搜索'
+        if self.message and time.monotonic()-self.message_at >= 3:
+            self.message = ''
         message = self.message
         if self.job:
             message = '测速中… 仍可浏览'
         elif self.offer:
             message = f'更新到 {self.offer} · 仅更新工具，按 u 确认，其他键取消'
-        if message:
-            line(' '+message, panel_style('live' if message.startswith('✓') else 'warn'))
-        elif not short:
-            lines.append(segment(rule, 'rule'))
+        if roomy or sidebar:
+            lines.append(bar)
 
         footer = ''
         used = 0
-        if not sidebar and not self.job:
+        if message:
+            text = fit(' ' + message, w)
+            footer = segment(text, 'live' if message.startswith('✓') else 'warn')
+            used = sum(map(cell_width, text))
+        elif not sidebar and not self.job:
             caption = '确认更新' if self.offer else '检查更新'
             footer = segment('[u]', 'key') + segment(' '+caption)
             used = 4+sum(map(cell_width, caption))
             for x in range(1, used+1):
                 self.hits[x, len(lines)+1] = 'u'
-        for text in (hint, hint.replace('    ', ' '), f'{arrows} 移动  Enter 确认'):
-            gap = w-used-sum(map(cell_width, text))
-            if gap >= 2:
-                footer += ' '*gap + segment(text, 'muted')
-                break
-        if not (short and message):
-            lines.append(footer)
+        if not (message and used > w//2):
+            for text in (hint, hint.replace('    ', ' '), f'{arrows} 移动  Enter 确认'):
+                gap = w-used-sum(map(cell_width, text))
+                if gap >= 2:
+                    footer += ' '*gap + segment(text, 'muted')
+                    break
+        lines.append(footer)
         self.small = cols < 42 or height < 10
         if self.small:
             lines = [fit('窗口过小 · 需要 42×10 · q 退出', w)]
@@ -482,7 +504,6 @@ class Panel:
             return
         if key == 'q':
             return True
-        self.message = ''
         if key in ('left', 'right') and self.across == 2:
             depth = self.size//2
             target = self.start+(self.pos-self.start)%depth + (depth if key == 'right' else 0)
@@ -507,27 +528,27 @@ class Panel:
             if key == 'c' and self.items:
                 name = self.items[self.pos][1]
                 if self.page == '配置':
-                    self.message = copy_value('config', str(HOME/name), '')
+                    self.notify(copy_value('config', str(HOME/name), ''))
                 else:
-                    self.message = copy_value(kind, self.conf, name)
+                    self.notify(copy_value(kind, self.conf, name))
             elif key != 'c':
-                self.message = copy_value(kind, self.conf, self.now)
+                self.notify(copy_value(kind, self.conf, self.now))
         elif self.job:
             return
         elif key == 'u':
-            self.message = '更新工具中…' if offer else '检查工具更新中…'
+            self.notify('更新工具中…' if offer else '检查工具更新中…')
             self.draw()
             updater = BIN/'vpn_update.py'
             if offer:
-                self.message = run(sys.executable, updater, 'upgrade', offer).strip()
+                self.notify(run(sys.executable, updater, 'upgrade', offer).strip())
             else:
                 tag = run(sys.executable, updater, 'probe').strip()
                 if version(tag) > version(VERSION):
                     self.offer = tag
                 else:
-                    self.message = '✓ VPN Kit 已是最新 '+VERSION
+                    self.notify('✓ VPN Kit 已是最新 '+VERSION)
         elif key == 't' and (not self.group or self.page != '节点'):
-            self.message = '请先在节点页选择可用的节点组'
+            self.notify('请先在节点页选择可用的节点组')
         elif key == 't':
             self.output = tempfile.TemporaryFile()
             self.job = subprocess.Popen([BIN/'vpnping', 'json'], stdout=self.output,
@@ -551,10 +572,10 @@ class Panel:
                 self.execute('node', '--name', name)
 
     def execute(self, *args):
-        self.message = '执行中…'
+        self.notify('执行中…')
         self.draw()
         result = run(BIN/'vpn', *args)
-        self.message = result.strip().splitlines()[-1] if result.strip() else '完成'
+        self.notify(result.strip().splitlines()[-1] if result.strip() else '完成')
         self.refresh()
 
     def finish_ping(self):
@@ -569,7 +590,7 @@ class Panel:
             selected = self.items[self.pos]
             self.pos = rows(self.names, self.delays, self.query).index(selected)
         self.click = (None, 0)
-        self.message = '测速完成 · 已按延迟排序，编号不变'
+        self.notify('测速完成 · 已按延迟排序，编号不变')
 
 
 def read_key():
@@ -626,8 +647,10 @@ def main():
                         if panel.action(read_key()):
                             return
                         break
+                    if panel.message or panel.job:
+                        panel.draw()
             except (OSError, ValueError, KeyError) as error:
-                panel.message = str(error)
+                panel.notify(str(error))
     finally:
         termios.tcsetattr(0, termios.TCSADRAIN, old)
         print('\033[?1006l\033[?1000l\033[?25h\033[?1049l', end='', flush=True)
