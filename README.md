@@ -208,7 +208,9 @@ vpn restart       # 或重启内核
 | 切换模式、选择配置、浏览最近 200 行日志 | `m`、`f`、`l` |
 | 直接开启或关闭 VPN | `o` |
 
-节点列表最多显示 15 行。窗口宽度达到 80 列且一栏放不下时，自动分为两栏，按从左到右、从上到下的顺序排列。标题显示当前可见范围和总数。
+窗口达到 70 列 × 24 行时，左侧显示操作菜单，右侧显示列表。较小的窗口使用横向菜单。控制台沿用终端主题，光标所在项使用反显。
+
+节点列表最多显示 15 行。侧栏布局下窗口宽度达到 106 列（横向菜单下为 80 列）且一栏放不下时，自动分为两栏，先从上到下排满左栏，再排右栏。标题显示当前可见范围和总数。
 
 支持鼠标的终端可以点击方括号按钮，单击选中一项，双击确认切换，滚轮浏览。按钮只在 `vpn ui` 内有效。窗口最小为 42 列 × 10 行，窄屏隐藏的按钮仍可用快捷键操作。设定 `NO_COLOR=1` 可关闭配色。
 
@@ -289,6 +291,12 @@ vpn uninstall -y     # 跳过确认
 **端口 7890、7891 或 9090 被占用？** 先退出占用端口的代理软件（ClashX、Clash Verge、FlClash 等），然后重试。
 
 **GEOIP 规则启动失败？** `vpn on`、`vpn use` 和 `vpn reload` 会在加载常见 MMDB 型 GEOIP 规则前检查数据库。下载在临时目录完成，经大小、格式和 mihomo 试读校验后原子替换。若所有下载源不可用，按报错路径提供经过 SHA-256 校验的 MMDB，或按离线流程重装。若配置使用 `geodata-mode: true`，请查看 `vpn log` 并检查对应的 `GeoIP.dat`。
+
+**macOS 启动后端口可用，网页仍打不开？** `vpn-root` 在监听端口和控制 API 就绪后，用约 20 秒重试 mihomo 的 DNS 查询及经本机 HTTP 代理的 Google 204 请求。请求按当前配置的分流规则走，可同时检验匹配到的代理节点能否连接。探测超时会提示 DNS 和代理各自的状态，内核会继续运行。开机启动的提示在 `/tmp/vpn-boot.log`。
+
+**订阅节点域名解析失败？** 可以在本地自定义 YAML 的 `dns.nameserver-policy` 中，把订阅里对应域名后缀的单个服务器改成列表，保留原上游并加入已验证能解析该后缀的公共 DNS，例如 `223.5.5.5` 和 `119.29.29.29`。命中策略的域名使用该列表，mihomo 可能并发查询这些服务器。如果配置定义了 `dns.proxy-server-nameserver`，请在 `dns.proxy-server-nameserver-policy` 中配置节点域名的对应策略。改完用 `vpn reload` 应用。 [mihomo DNS 配置](https://wiki.metacubex.one/en/config/dns/)
+
+**macOS 日志太大？** `logs/mihomo.log` 在运行期间按约 10 MiB 轮转，保留最近三个旧文件 `mihomo.log.1` 到 `mihomo.log.3`。用 `vpn log` 查看当前日志。
 
 **系统代理没设上？** 一般是网络服务名没匹配到，`VPN_SERVICE="以太网" vpn on` 显式指定（`networksetup -listallnetworkservices` 可看列表）。
 

@@ -13,7 +13,7 @@ import tempfile
 import time
 import zipfile
 
-VERSION = 'v1.0.2'
+VERSION = 'v1.1.0'
 BIN = Path(__file__).resolve().parent
 STATE = Path.home()/'.local/state/vpn-kit'
 REPO = 'hooweiwei/vpn-kit'

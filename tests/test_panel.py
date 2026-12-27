@@ -35,12 +35,13 @@ class PanelTest(unittest.TestCase):
             panel = ui.Panel()
         panel.names = ['🇭🇰 香港A%02d | 下载专用 | x0.01' % i for i in range(1, 48)]
         panel.now = panel.names[27]
+        panel.data = {"all": panel.names}
         panel.pos = 27
         panel.conf = '订阅.yaml'
         panel.running = True
         panel.mode, panel.tun, panel.proxy, panel.group = 'rule', '开', '开', '选择节点'
 
-        def render(cols=80, height=50):
+        def render(cols=120, height=27):
             with patch.object(os, 'get_terminal_size', return_value=(cols, height)), redirect_stdout(io.StringIO()) as buf:
                 panel.draw()
             lines = re.sub(r'\033\[[HKJ]', '', buf.getvalue()).splitlines()
@@ -50,57 +51,98 @@ class PanelTest(unittest.TestCase):
             return lines
 
         lines = render()
-        self.assertIn('1–30/47', lines[11])
-        self.assertIn('SOCKS:7891', lines[7])
-        self.assertEqual(lines[1], '│' + 'VPN KIT'.center(77) + '│')
-        self.assertEqual(lines[2], '│' + ui.VERSION.center(77) + '│')
-        self.assertIn('模式 规则分流', lines[4])
-        self.assertIn('线路', lines[12])
-        self.assertIn('倍率', lines[12])
-        self.assertIn('下载专用', lines[13])
-        self.assertIn('x0.01', lines[13])
-        self.assertIn('●', lines[26])
+        self.assertEqual(len(lines), 27)
+        self.assertEqual(lines[1], '│' + 'VPN KIT'.center(117) + '│')
+        self.assertEqual(lines[2], '│' + ui.VERSION.center(117) + '│')
+        for row, left, right in zip(lines[4:7], ('状态','系统代理','TUN'), ('模式','节点','配置')):
+            self.assertTrue(row.startswith(' '+left))
+            self.assertEqual(sum(map(ui.cell_width, row[:row.index(right)])), 26)
+        self.assertIn('1–30/47', lines[8])
+        self.assertIn('线路', lines[9])
+        self.assertIn('倍率', lines[9])
+        self.assertIn('下载专用', lines[10])
+        self.assertIn('x0.01', lines[10])
+        self.assertIn('●', lines[22])
+        self.assertIn('[s] SOCKS :7891', lines[15])
+        self.assertTrue(lines[8].startswith(' 操作'))
+        self.assertNotIn((3, 9), panel.hits)
+        for i in range(15):
+            self.assertEqual(panel.hits[30, 11+i], i)
+            self.assertEqual(panel.hits[80, 11+i], i+15)
+            self.assertIn(' · ', lines[10+i])
         with patch.object(ui, 'run', return_value='v99.0.0'), patch.object(panel, 'draw'):
-            panel.action((0, 3, 30))
+            panel.action((0, 3, 23))
             self.assertEqual(panel.offer, 'v99.0.0')
             panel.action('left')
             self.assertIsNone(panel.offer)
-        self.assertEqual(panel.hits[18, 8], 's')
-        self.assertEqual(panel.hits[18, 9], 'm')
-        self.assertEqual(panel.hits[18, 10], 't')
-        wide = render(120)
-        self.assertTrue(wide[4].rstrip().endswith('模式 规则分流'))
-        self.assertEqual(panel.hits[109, 8], 'r')
-        self.assertEqual(panel.hits[109, 9], 'q')
-        self.assertEqual(panel.hits[118, 10], 'esc')
-        self.assertNotIn((119, 10), panel.hits)
-        render()
-        panel.action((0, 52, 14))
-        self.assertEqual(panel.pos, 1)
+        self.assertEqual(panel.hits[3, 16], 's')
+        self.assertEqual(panel.hits[3, 11], 'm')
+        self.assertEqual(panel.hits[3, 19], 't')
+        self.assertFalse(lines[21].split('│')[0].strip())
+        self.assertNotIn((3, 22), panel.hits)
+        self.assertIn('[u] 检查更新', lines[22])
+        self.assertIn('[Esc] 返回', lines[23])
+        self.assertIn('[q] 退出', lines[24])
+        self.assertNotIn('[', lines[-1])
+        self.assertTrue(lines[-1].endswith('PgUp/PgDn 翻页'))
+        self.assertEqual(sum(map(ui.cell_width, lines[-1])), 119)
+        self.assertEqual(''.join(lines).count('退出'), 1)
+        self.assertEqual(''.join(lines).count('返回'), 1)
+        self.assertEqual(panel.hits[3, 24], 'esc')
+        self.assertTrue(panel.action((0, 3, 25)))
+        self.assertNotIn((24, 11), panel.hits)
+        self.assertNotIn((73, 11), panel.hits)
+        panel.action((0, 80, 11))
+        self.assertEqual(panel.pos, 15)
         panel.action('down')
         panel.action('left')
-        self.assertEqual(panel.pos, 2)
-        panel.action((65, 52, 14))
-        self.assertIn('7–36/47', render()[11])
+        self.assertEqual(panel.pos, 1)
+        panel.action('right')
+        self.assertEqual(panel.pos, 16)
+        panel.action((65, 80, 11))
+        self.assertIn('4–33/47', render()[8])
         panel.action('pgdn')
         render()
         panel.action('pgdn')
-        self.assertIn('19–47/47', render()[11])
+        self.assertIn('18–47/47', render()[8])
         self.assertEqual(panel.pos, 46)
-        self.assertNotIn((52, 28), panel.hits)
-        self.assertIn('33–47/47', render(79)[11])
+        self.assertEqual(panel.hits[80, 25], 46)
+        self.assertIn('33–47/47', render(105)[8])
         self.assertEqual(panel.across, 1)
         panel.delays = {panel.now: 10}
         render(80, 16)
         self.assertEqual(panel.size, 16)
         panel.query = 'A28'
-        self.assertIn('1–1/1', render()[11])
+        self.assertIn('1–1/1', render()[8])
         self.assertEqual(panel.across, 1)
         render(42, 10)
         panel.query = ''
         for cols in (42, 65, 70, 71, 80, 98, 125, 165):
-            for height in (10, 18, 19, 24, 50):
-                render(cols, height)
+            for height in (10, 18, 19, 23, 24, 25, 26, 27, 50):
+                frame = render(cols, height)
+                if cols >= 70 and height >= 24:
+                    top = 7 if height == 24 else 8
+                    for row in frame[top+1:top+13]:
+                        self.assertTrue(row.startswith(' ['))
+                    last_row = top+16 if height >= 27 else top+15
+                    if height >= 27:
+                        self.assertFalse(frame[top+13].split('│')[0].strip())
+                    self.assertEqual(panel.hits[3, last_row+1], 'q')
+                    self.assertNotIn('[', frame[-1])
+        render(80, 24)
+        self.assertIn('1–14/47', render(80, 24)[7])
+        self.assertEqual(panel.hits[3, 23], 'q')
+        panel.action((0, 3, 10))
+        render()
+        self.assertEqual(panel.page, '模式')
+        self.assertNotIn((24, 10), panel.hits)
+        self.assertEqual(panel.hits[27, 10], 0)
+        self.assertEqual(panel.hits[3, 11], 'm')
+        panel.action('esc')
+        self.assertEqual(panel.page, '节点')
+        narrow = render(42)
+        self.assertIn("节点", narrow[5])
+        self.assertIn("配置", narrow[5])
 
     def test_node_styles(self):
         name = '🇭🇰 香港 | IEPL | x1.5'
@@ -111,8 +153,10 @@ class PanelTest(unittest.TestCase):
             os.environ.pop('NO_COLOR', None)
             os.environ['TERM'] = 'xterm'
             row = ui.panel_node(48, True, (1234, name), name, {name: 91}, True)
-            self.assertIn('48;2;35;49;59', row)
-            self.assertIn('38;2;147;200;164', row)
+            self.assertIn('\033[7m', row)
+            normal = ui.panel_node(48, True, (1234, name), name, {name: 91})
+            self.assertIn('\033[32m', normal)
+            self.assertNotRegex(row + normal, r'\033\[(38|48);')
             os.environ['NO_COLOR'] = '1'
             plain = ui.panel_node(48, True, (1234, name), name, {name: 91}, True)
             self.assertEqual(re.sub(r'\033\[[0-9;]*m', '', row), plain)

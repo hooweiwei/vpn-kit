@@ -133,6 +133,106 @@ stop_kernels() {
   return 1
 }
 
+wait_connectivity() {
+  local pid="$1" deadline=$((SECONDS + 20)) dns=no proxy=no code
+  while [ "$SECONDS" -lt "$deadline" ] && is_kernel "$pid"; do
+    dns=no
+    if curl -q --noproxy '*' -fsS --max-time 2 "$API/dns/query?name=apple.com&type=A" 2>/dev/null |
+       /usr/bin/python3 -c 'import json, sys; sys.exit(not any(a.get("type") == 1 for a in json.load(sys.stdin).get("Answer", [])))' 2>/dev/null; then
+      dns=yes
+    fi
+    proxy=no
+    code=$(curl -q --noproxy '' -s --max-time 3 -o /dev/null -w '%{http_code}' \
+      --proxy "http://$HOST:$HTTP" https://www.google.com/generate_204) || code=
+    [ "$code" != 204 ] || proxy=yes
+    [ "$dns/$proxy" != yes/yes ] || return 0
+    sleep 2
+  done
+  is_kernel "$pid" || return 1
+  echo "连通性仍在等待（DNS 响应: ${dns}，Google 204: ${proxy}）；内核继续运行。日志: $LOG" >&2
+}
+
+launch_kernel() {
+  /usr/bin/python3 - "$MIHOMO" "$CONF_DIR" "$1" "$LOG" <<'PYEOF'
+import os, pwd, select, subprocess, sys
+
+mihomo, conf_dir, conf, log = sys.argv[1:]
+owner = pwd.getpwuid(os.stat(conf_dir).st_uid)
+writer = r'''
+import fcntl, os, sys
+from pathlib import Path
+
+log = Path(sys.argv[1])
+limit = 10 * 1024 * 1024
+log.parent.mkdir(exist_ok=True)
+
+def open_log():
+    if log.exists() and log.stat().st_size >= limit:
+        for index in (2, 1):
+            source = log.with_name(f"{log.name}.{index}")
+            if source.exists():
+                source.replace(log.with_name(f"{log.name}.{index + 1}"))
+        log.replace(log.with_name(f"{log.name}.1"))
+    return log.open("ab", buffering=0)
+
+with log.with_name(f"{log.name}.lock").open("a") as lock:
+    # A previous kernel's logger may still be draining its pipe during a restart.
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    output = open_log()
+    start = os.fstat(output.fileno())
+    print(start.st_ino, start.st_size + 1, flush=True)
+    sys.stdout.close()
+    failed = False
+    for line in sys.stdin.buffer:
+        try:
+            if output.closed or output.tell() >= limit:
+                output.close()
+                output = open_log()
+            output.write(line)
+        except OSError as error:
+            if not failed:
+                print(f"mihomo log: {error}", file=sys.stderr, flush=True)
+            failed = True
+        else:
+            failed = False
+    output.close()
+'''
+identity = {}
+if os.geteuid() == 0:
+    identity = dict(user=owner.pw_uid, group=owner.pw_gid, extra_groups=[])
+logger = subprocess.Popen([sys.executable, '-c', writer, log], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, start_new_session=True,
+                          umask=0o077, **identity)
+with logger.stdin, logger.stdout:
+    if not select.select([logger.stdout], [], [], 5)[0]:
+        logger.terminate()
+        sys.exit('等待 mihomo 日志打开超时')
+    position = logger.stdout.readline().decode().strip()
+    if not position:
+        sys.exit('无法打开 mihomo 日志')
+    process = subprocess.Popen([mihomo, '-d', conf_dir, '-f', conf],
+                               stdin=subprocess.DEVNULL, stdout=logger.stdin,
+                               stderr=subprocess.STDOUT, start_new_session=True)
+print(process.pid, position)
+PYEOF
+}
+
+startup_log() {
+  local inode="$1" offset="$2" path found=0
+  if [ "$(stat -f %i "$LOG" 2>/dev/null)" = "$inode" ]; then
+    tail -c "+$offset" "$LOG"
+    return
+  fi
+  for path in "$LOG.3" "$LOG.2" "$LOG.1" "$LOG"; do
+    if [ "$(stat -f %i "$path" 2>/dev/null)" = "$inode" ]; then
+      tail -c "+$offset" "$path"
+      found=1
+    elif [ "$found" -eq 1 ] || [ "$path" = "$LOG" ]; then
+      [ ! -f "$path" ] || cat "$path"
+    fi
+  done
+}
+
 geo_startup_hint() {
   echo "Geo 数据下载失败时，可先准备 $CONF_DIR/geoip.metadb 后重试。" >&2
   echo "MMDB 镜像: https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.metadb" >&2
@@ -140,11 +240,11 @@ geo_startup_hint() {
 }
 
 wait_ready() {
-  local pid="$1" log_offset="$2" started="$SECONDS" timeout=60 next_notice=0 elapsed
+  local pid="$1" log_inode="$2" log_offset="$3" started="$SECONDS" timeout=60 next_notice=0 elapsed
   while :; do
     if ! is_kernel "$pid"; then
       echo "内核已提前退出，查看 $LOG" >&2
-      if tail -c "+$log_offset" "$LOG" | grep -Ei 'mmdb|geoip|geosite|asn[.]mmdb' >/dev/null; then
+      if startup_log "$log_inode" "$log_offset" | grep -Eiq 'mmdb|geoip|geosite|asn[.]mmdb'; then
         geo_startup_hint
       fi
       return 1
@@ -152,7 +252,7 @@ wait_ready() {
     ready "$pid" && return 0
     elapsed=$((SECONDS - started))
     if [ "$timeout" -eq 60 ] &&
-       tail -c "+$log_offset" "$LOG" | grep -Ei '(MMDB|GeoIP[.]dat|GeoSite[.]dat|ASN).* (start download|remove and download)|downloading.*(geo|mmdb|asn)' >/dev/null; then
+       startup_log "$log_inode" "$log_offset" | grep -Eiq '(MMDB|GeoIP[.]dat|GeoSite[.]dat|ASN).* (start download|remove and download)|downloading.*(geo|mmdb|asn)'; then
       timeout=360
     fi
     if [ "$timeout" -eq 360 ] && [ "$elapsed" -ge "$next_notice" ]; then
@@ -182,6 +282,11 @@ case "${1:-}" in
   start|start-if-needed)
     if [ "$1" = start-if-needed ] && ready_pid >/dev/null; then exit 0; fi
     CONF="${2:-}"
+    skip_connectivity=0
+    if [ "$1" = start ] && [ "$CONF" = --skip-connectivity-check ]; then
+      skip_connectivity=1
+      CONF="${3:-}"
+    fi
     if [ -z "$CONF" ]; then
       if [ -f "$CONF_DIR/.active-config" ]; then
         CONF="$(cat "$CONF_DIR/.active-config")"
@@ -194,22 +299,15 @@ case "${1:-}" in
     stop_kernels $(kernel_pids) || exit 1
     check_ports || exit 1
     proxy_off || exit 1
-    mkdir -p "$LOG_DIR" && touch "$LOG" || exit 1
-    offset=$(wc -c < "$LOG") || exit 1
-    # macOS 没有 setsid 命令，用 start_new_session 脱离终端。
-    pid=$(/usr/bin/python3 - "$MIHOMO" "$CONF_DIR" "$CONF" "$LOG" <<'PYEOF'
-import subprocess, sys
-mihomo, conf_dir, conf, log = sys.argv[1:5]
-with open(log, 'a') as f:
-    process = subprocess.Popen([mihomo, '-d', conf_dir, '-f', conf],
-                               stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT,
-                               start_new_session=True, close_fds=True)
-    print(process.pid)
-PYEOF
-    ) || exit 1
-    if ! wait_ready "$pid" "$((offset + 1))"; then
+    launch=$(launch_kernel "$CONF") || exit 1
+    read -r pid inode offset <<<"$launch"
+    if ! wait_ready "$pid" "$inode" "$offset"; then
       check_ports allow-own
       stop_kernels "$pid"
+      exit 1
+    fi
+    if [ "$skip_connectivity" -eq 0 ] && ! wait_connectivity "$pid"; then
+      echo "内核在连通性检测期间退出，查看 $LOG" >&2
       exit 1
     fi
     if ! proxy_on; then
@@ -241,6 +339,6 @@ PYEOF
     install -S -o root -g wheel -m 755 "$NEW" "$MIHOMO" || { echo "安装失败" >&2; exit 1; }
     echo "installed $("$MIHOMO" -v 2>/dev/null | head -1 | awk '{print $3}')"
     ;;
-  *) echo "usage: vpn-root start [conf] | stop | status | check-ports | proxy-on | proxy-off | install-kernel <bin>" >&2; exit 1 ;;
+  *) echo "usage: vpn-root start [--skip-connectivity-check] [conf] | start-if-needed [conf] | stop | status | check-ports | proxy-on | proxy-off | install-kernel <bin>" >&2; exit 1 ;;
 esac
 exit 0

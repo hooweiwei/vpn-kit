@@ -148,7 +148,11 @@ if sudo launchctl print "system/$LABEL" >/dev/null 2>&1; then
   sudo launchctl bootout "system/$LABEL"
 fi
 echo "→ 启动并验证内核…"
-sudo "$ROOT_HELPER_DST" start
+if [ "$OFFLINE" -eq 1 ]; then
+  sudo "$ROOT_HELPER_DST" start --skip-connectivity-check
+else
+  sudo "$ROOT_HELPER_DST" start
+fi
 sudo install -o root -g wheel -m 644 "$TMP_INSTALL/$LABEL.plist" "$PLIST_DST"
 sudo launchctl bootstrap system "$PLIST_DST"
 sudo -n "$ROOT_HELPER_DST" status >/dev/null

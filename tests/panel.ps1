@@ -39,7 +39,7 @@ Write-Host 'Panel checks passed'
 
 # Exercise the layout and input loop without a native Windows console.
 class PanelConsole {
-  static [int]$WindowWidth = 80
+  static [int]$WindowWidth = 120
   static [int]$WindowHeight = 50
   static [int]$WindowTop
   static [int]$WindowLeft
@@ -62,7 +62,7 @@ class PanelInput {
   static [int]$Step
   static [void] Stop() {}
   static [string] Read() {
-    return @('Click,50,13,0','DownArrow','LeftArrow','c','WheelDown','PageDown','PageDown','q')[[PanelInput]::Step++]
+    return @('Click,80,10,0','DownArrow','LeftArrow','Click,3,20,0','WheelDown','PageDown','PageDown','Click,3,23,0','Click,3,24,0','q')[[PanelInput]::Step++]
   }
 }
 $source = Get-Content (Join-Path $dir 'vpn-ui.ps1') -Raw -Encoding UTF8
@@ -72,8 +72,9 @@ $KitVersion = 'v1.0.0'
 $Conf = '/vpn/test.yaml'
 $names = @(1..47 | ForEach-Object { "香港 $_" })
 Show-Panel
-Assert-Equal $copied '香港 3'
-foreach ($range in @('VPN KIT','v1.0.0','模式','规则分流','线路','倍率','1–30/47','7–36/47','19–47/47')) {
-  if (-not ([PanelConsole]::Output -like "*$range*")) { throw "Missing range $range" }
+Assert-Equal $copied '香港 2'
+Assert-Equal ([PanelInput]::Step) 8
+foreach ($range in @('VPN KIT','v1.0.0','操作','[u] 检查更新','[Esc] 返回','[q] 退出','[o] 关闭代理','[h] HTTP :7890','模式','规则分流','线路','倍率','1–30/47','4–33/47','18–47/47')) {
+  if (-not ([PanelConsole]::Output -like ("*" + [WildcardPattern]::Escape($range) + "*"))) { throw "Missing range $range" }
 }
 Write-Host 'Grid checks passed'

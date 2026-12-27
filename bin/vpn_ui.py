@@ -71,29 +71,15 @@ def delay(delays, name):
     return value if isinstance(value, int) and value > 0 else None
 
 
-# True color, indexed color and basic terminal fallbacks.
-PALETTE = {
-    'text': ('208;213;218', 252, '39'),
-    'title': ('242;244;246', 255, '1'),
-    'muted': ('146;158;168', 246, '90'),
-    'rule': ('70;81;90', 239, '90'),
-    'key': ('170;207;225', 152, '36'),
-    'live': ('147;200;164', 114, '32'),
-    'warn': ('227;194;133', 180, '33'),
-    'bad': ('224;143;143', 174, '31'),
+# Use the terminal's default colors and its own ANSI accents.
+PANEL_STYLES = {
+    'text': '0', 'title': '1', 'muted': '2', 'rule': '2',
+    'key': '36', 'live': '32', 'warn': '33', 'bad': '31',
 }
 
 
 def panel_style(role, focus=False):
-    rgb, index, basic = PALETTE[role]
-    if os.getenv('COLORTERM') in ('truecolor', '24bit'):
-        bg = '35;49;59' if focus else '16;20;23'
-        code = f'48;2;{bg};38;2;{rgb}'
-    elif '256' in os.getenv('TERM', ''):
-        code = f'48;5;{235 if focus else 233};38;5;{index}'
-    else:
-        return ('7;' if focus else '') + basic
-    return code + (';1' if role == 'title' else '')
+    return '7' if focus else PANEL_STYLES[role]
 
 
 def segment(text, role='text', focus=False):
@@ -313,61 +299,75 @@ class Panel:
 
         power = '● 运行中' if self.running else '○ 未运行'
         mode = MODES.get(self.mode, '—')
-        step = (w - 14) // 3
-        config_start = min(2*step, max(w//2, w-42))
-        if w >= 70:
-            lines.append(pair('状态', power, step, 'live' if self.running else 'warn') +
-                         pair('系统代理', self.proxy, step) + pair('TUN', self.tun, step) +
-                         pair('模式', mode, w-3*step, 'title'))
+        sidebar = 26 if w >= 69 and height >= 24 else 0
+        if sidebar:
+            def status(label, value, detail, content, tone='text'):
+                lines.append(segment(' '+cell(label, 10), 'muted') +
+                             segment(cell(value, sidebar-11), tone) +
+                             segment(cell(detail, 7), 'muted') +
+                             segment(cell(content, w-sidebar-7), 'text' if detail == '配置' else 'title'))
+
+            status('状态', power, '模式', mode, 'live' if self.running else 'warn')
+            status('系统代理', self.proxy, '节点', self.now or '—')
+            status('TUN', self.tun, '配置', Path(self.conf).name)
+            if height > 24:
+                lines.append(segment(rule, 'rule'))
         else:
-            lines.append(segment(power, 'live' if self.running else 'warn') + segment('  ') +
-                         pair('代理', self.proxy, 9) + pair('TUN', self.tun, 8) + pair('模式', mode, w-27))
-        lines.append(pair('节点', self.now or '—', config_start-1, 'title') + segment(' ') +
-                     pair('配置', Path(self.conf).name, w-config_start))
-        if roomy:
-            lines.append(segment(rule, 'rule'))
-        buttons([('h', 'h HTTP:7890' if slot >= 15 else 'h HTTP'),
-                 ('s', 's SOCKS:7891' if slot >= 15 else 's SOCKS'),
-                 ('e', 'e 环境变量'), ('p', 'p 配置路径'), ('r', 'r 刷新')])
-        buttons([('o', 'o 关闭' if self.running else 'o 开启'), ('m', 'm 模式'),
-                 ('f', 'f 配置'), ('l', 'l 日志'), ('q', 'q 退出')])
-        tools = [('enter', 'Enter 切换')] if self.page != '日志' else []
-        if self.page == '节点':
-            tools.append(('t', 't 测速'))
-        buttons(tools + [('/', '/ 搜索'), ('c', 'c 复制'), ('esc', 'Esc 返回')])
-        if roomy:
-            lines.append(segment(rule, 'rule'))
+            # Leave extra room for node and config names, with a one-cell gutter.
+            first = max(14, w // 4)
+            middle = (w-first) // 2
+            last = w-first-middle
+            lines.append(pair('状态', power, first, 'live' if self.running else 'warn') +
+                         pair('系统代理', self.proxy, middle) + pair('TUN', self.tun, last))
+            lines.append(pair('模式', mode, first, 'title') +
+                         pair('节点', self.now or '—', middle-1, 'title') + segment(' ') +
+                         pair('配置', Path(self.conf).name, last))
+            if roomy:
+                lines.append(segment(rule, 'rule'))
+            buttons([('h', 'h HTTP:7890' if slot >= 15 else 'h HTTP'),
+                     ('s', 's SOCKS:7891' if slot >= 15 else 's SOCKS'),
+                     ('e', 'e 环境变量'), ('p', 'p 配置路径'), ('r', 'r 刷新')])
+            buttons([('o', 'o 关闭' if self.running else 'o 开启'), ('m', 'm 模式'),
+                     ('f', 'f 配置'), ('l', 'l 日志'), ('q', 'q 退出')])
+            tools = [('enter', 'Enter 切换')] if self.page != '日志' else []
+            if self.page == '节点':
+                tools.append(('t', 't 测速'))
+            buttons(tools + [('/', '/ 搜索'), ('c', 'c 复制'), ('esc', 'Esc 返回')])
+            if roomy:
+                lines.append(segment(rule, 'rule'))
+        body = len(lines)
+        content_width = w-sidebar
         self.items = rows(self.names, self.delays if self.page == '节点' else None, self.query)
         count = len(self.items)
         self.pos = min(max(0, self.pos), max(0, count-1))
         nodes = self.page == '节点'
         header = roomy and nodes
-        capacity = max(1, height-len(lines)-3-int(header))
+        short = sidebar and height < 26
+        capacity = max(1, height-body-1-int(header)-(1 if short else 2))
         depth = min(15, capacity) if nodes else capacity
-        self.across = 2 if nodes and w >= 79 and count > depth else 1
-        width = (w-3)//2 if self.across == 2 else w
+        self.across = 2 if nodes and content_width >= 79 and count > depth else 1
+        width = (content_width-3)//2 if self.across == 2 else content_width
         self.size = depth*self.across
-        # Keep pairs together while scrolling, including an odd final row.
-        last = max(0, (count+self.across-1)//self.across-depth)
-        top = min(self.start//self.across, last, self.pos//self.across)
-        self.start = max(top, self.pos//self.across-depth+1)*self.across
+        # Fill the left column first, then the right, within one scrolling window.
+        last = max(0, count-self.size)
+        self.start = max(min(self.start, last, self.pos), self.pos-self.size+1)
         end = min(count, self.start+self.size)
         span = f'{self.start+1}–{end}/{count}' if count else '0/0'
         context = '搜索  ' + self.query + '▏' if self.editing else self.query or self.group
-        legend = nodes and w >= 65 and not (self.editing or self.query)
+        legend = nodes and content_width >= 65 and not (self.editing or self.query)
         lines.append(segment(self.page, 'title') +
-                     segment(cell(f'  {span}   {context}', w-4-(23 if legend else 0)), 'muted') +
+                     segment(cell(f'  {span}   {context}', content_width-4-(23 if legend else 0)), 'muted') +
                      (segment('● 当前连接   ', 'live') + segment('› 光标位置', 'key') if legend else ''))
-        divider = segment(' │ ', 'rule')
+        divider = segment(' · ', 'rule')
         if header:
             lines.append(divider.join([panel_node(width, self.delays is not None)]*self.across))
-        for j in range(self.start, end, self.across):
+        for j in range(self.start, min(end, self.start+depth)):
             if nodes:
                 parts = []
-                for k in range(j, min(j+self.across, end)):
+                for k in range(j, end, depth):
                     parts.append(panel_node(width, self.delays is not None, self.items[k],
                                             self.now, self.delays, k == self.pos))
-                    left = 1+(k-j)*(width+3)
+                    left = sidebar+1+(k-j)//depth*(width+3)
                     for x in range(left, left+width):
                         self.hits[x, len(lines)+1] = k
                 lines.append(divider.join(parts))
@@ -376,34 +376,69 @@ class Panel:
                 current = (self.page == '配置' and str(HOME/n) == self.conf) or (self.page == '模式' and n == self.mode)
                 title = MODES[n] if self.page == '模式' else n
                 prefix = ('› ' if j == self.pos else '  ') + ('● ' if current else '  ')
-                lines.append(segment(cell(prefix + title, w), 'live' if current else 'text', j == self.pos))
-                self.hits[0, len(lines)] = j
+                lines.append(segment(cell(prefix + title, width), 'live' if current else 'text', j == self.pos))
+                for x in range(sidebar+1, sidebar+width+1):
+                    self.hits[x, len(lines)] = j
         if not count:
             line(' 暂无结果' if self.running else ' 按 o 启动 VPN', panel_style('muted'))
+        if sidebar:
+            menu = [
+                None, ('o', '关闭代理' if self.running else '开启代理'), ('m', '切换模式'),
+                ('f', '选择配置'), ('l', '查看日志'), ('r', '刷新'),
+                ('h', 'HTTP :7890'), ('s', 'SOCKS :7891'), ('e', '环境变量'), ('p', '配置路径'),
+                ('t', '测速'), ('/', '搜索'), ('c', '复制名称' if nodes else '复制'),
+                ('u', '确认更新' if self.offer else '检查更新'),
+                ('Esc', '清除' if self.query else '返回'), ('q', '退出'),
+            ]
+            footer_rows = 1 if short else 2
+            if len(menu)+footer_rows+1 <= height-body:
+                menu.insert(len(menu)-3, None)
+            menu = menu[:max(0, height-body-footer_rows)]
+            lines.extend([''] * (body+len(menu)-len(lines)))
+            for y in range(body, len(lines)):
+                entry = menu[y-body] if y-body < len(menu) else None
+                prefix = ' '*(sidebar-3)
+                if y == body:
+                    prefix = segment(cell(' 操作', sidebar-3), 'title')
+                elif entry:
+                    key, caption = entry
+                    if (key == 't' and not nodes) or (key == 'u' and self.job):
+                        prefix = segment(cell(f' [{key}] {caption}', sidebar-3), 'muted')
+                    else:
+                        prefix = (segment(' [', 'muted') + segment(key, 'key') + segment('] ', 'muted') +
+                                  segment(cell(caption, sidebar-7-len(key))))
+                        for x in range(2, sidebar-2):
+                            self.hits[x, y+1] = key.lower()
+                lines[y] = prefix + segment('│  ', 'rule') + lines[y]
         arrows = '↑↓←→' if self.across == 2 else '↑↓'
-        hint = (f'{arrows} 移动  Enter 确认  PgUp/PgDn 翻页  q 退出' if w >= 48 else
-                f'{arrows} 移动  Enter 确认  q 退出')
+        hint = f'{arrows} 移动    Enter 确认    PgUp/PgDn 翻页'
         if self.editing:
-            hint = 'Enter 完成搜索   Esc 清除'
-        inline = w >= 70 and not (self.offer or self.job or self.message)
-        if inline:
+            hint = 'Enter 完成搜索'
+        message = self.message
+        if self.job:
+            message = '测速中… 仍可浏览'
+        elif self.offer:
+            message = f'更新到 {self.offer} · 仅更新工具，按 u 确认，其他键取消'
+        if message:
+            line(' '+message, panel_style('live' if message.startswith('✓') else 'warn'))
+        elif not short:
             lines.append(segment(rule, 'rule'))
-        if self.offer and not self.job:
-            label = f'[u] 更新到 {self.offer}'
-            for x in range(1, 1+sum(map(cell_width, label))):
+
+        footer = ''
+        used = 0
+        if not sidebar and not self.job:
+            caption = '确认更新' if self.offer else '检查更新'
+            footer = segment('[u]', 'key') + segment(' '+caption)
+            used = 4+sum(map(cell_width, caption))
+            for x in range(1, used+1):
                 self.hits[x, len(lines)+1] = 'u'
-            line(label+'  仅更新工具，其他键取消', panel_style('warn'))
-        elif self.message or self.job:
-            line(' ' + ('测速中… 仍可浏览，q 退出' if self.job else self.message),
-                 panel_style('live' if self.message.startswith('✓') else 'warn'))
-        else:
-            label = '[u] 检查更新'
-            for x in range(1, 1+sum(map(cell_width, label))):
-                self.hits[x, len(lines)+1] = 'u'
-            tail = segment(' '*(w//5-12) + hint, 'muted') if inline else segment(' '+rule[:w-13], 'rule')
-            lines.append(segment('[u]', 'key') + segment(label[3:]) + tail)
-        if not inline:
-            line(hint, panel_style('muted'))
+        for text in (hint, hint.replace('    ', ' '), f'{arrows} 移动  Enter 确认'):
+            gap = w-used-sum(map(cell_width, text))
+            if gap >= 2:
+                footer += ' '*gap + segment(text, 'muted')
+                break
+        if not (short and message):
+            lines.append(footer)
         self.small = cols < 42 or height < 10
         if self.small:
             lines = [fit('窗口过小 · 需要 42×10 · q 退出', w)]
@@ -417,7 +452,7 @@ class Panel:
         if isinstance(key, tuple):
             b, x, y = key
             if b in (64, 65):
-                step = (-3 if b == 64 else 3)*self.across
+                step = -3 if b == 64 else 3
                 self.start = max(0, self.start+step)
                 self.pos += step
                 return
@@ -449,9 +484,15 @@ class Panel:
             return True
         self.message = ''
         if key in ('left', 'right') and self.across == 2:
-            self.pos = self.pos//2*2 + int(key == 'right')
+            depth = self.size//2
+            target = self.start+(self.pos-self.start)%depth + (depth if key == 'right' else 0)
+            if target < len(self.items):
+                self.pos = target
         elif key in ('up', 'down', 'pgup', 'pgdn'):
-            self.pos += {'up':-self.across, 'down':self.across, 'pgup':-self.size, 'pgdn':self.size}[key]
+            step = {'up':-1, 'down':1, 'pgup':-self.size, 'pgdn':self.size}[key]
+            self.pos += step
+            if key in ('pgup', 'pgdn'):
+                self.start = max(0, self.start+step)
         elif key == '/':
             self.editing = True
         elif key == 'esc':

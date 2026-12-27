@@ -167,10 +167,10 @@ function Write-PanelCell($x, $y, $span, $text, $tone = 'Gray', $focus = $false) 
   [Console]::SetCursorPosition(([Console]::WindowLeft+$x), ([Console]::WindowTop+$y))
   $value = Limit-Row $text $span
   if ($useVT) {
-    $bg = if ($focus) { '35;49;59' } else { '16;20;23' }
-    [Console]::Write("$([char]27)[48;2;$bg;38;2;$($palette[$tone])m$value$([char]27)[0m")
+    $style = if ($focus) { '7' } else { $styles[$tone] }
+    [Console]::Write("$([char]27)[${style}m$value$([char]27)[0m")
   } else {
-    if ($null -eq $env:NO_COLOR) { [Console]::ForegroundColor = $tone }
+    if ($null -eq $env:NO_COLOR -and $tone -in @('Green','Yellow','Red','Cyan')) { [Console]::ForegroundColor = $tone }
     [Console]::Write($value)
     [Console]::ForegroundColor = $originalColor
   }
@@ -240,6 +240,46 @@ function Write-PanelNode($left, $rowY, $item, $focus = $false) {
   Write-PanelCell ($left+$offset) $rowY $room $title $tone $focus
 }
 
+function Write-PanelSidebar($top, $bottom) {
+  $menu = @(
+    ''
+    if ($state.Running) { 'o 关闭代理' } else { 'o 开启代理' }
+    'm 切换模式'; 'f 选择配置'; 'l 查看日志'; 'r 刷新'
+    'h HTTP :7890'; 's SOCKS :7891'; 'e 环境变量'; 'p 配置路径'
+    't 测速'
+    '/ 搜索'
+    if ($page -eq '节点') { 'c 复制名称' } else { 'c 复制' }
+    if ($offer) { 'u 确认更新' } else { 'u 检查更新' }
+    if ($filterText) { 'Esc 清除' } else { 'Esc 返回' }
+    'q 退出'
+  )
+  if ($menu.Count+3 -le $bottom-$top) { $menu = $menu[0..($menu.Count-4)] + @('') + $menu[($menu.Count-3)..($menu.Count-1)] }
+  Write-PanelCell 1 $top 4 '操作' White
+  for ($rowY=$top; $rowY -lt $bottom; $rowY++) {
+    Write-PanelCell ($sidebar-3) $rowY 3 '│  ' $border
+    if ($rowY-$top -ge $menu.Count -or !$menu[$rowY-$top]) { continue }
+    $hot, $caption = $menu[$rowY-$top].Split(' ',2)
+    if (($hot -eq 't' -and $page -ne '节点') -or ($hot -eq 'u' -and $pending)) {
+      Write-PanelCell 1 $rowY ($sidebar-4) "[$hot] $caption" DarkGray
+      continue
+    }
+    Write-PanelCell 1 $rowY ($sidebar-4) "[$hot] $caption"
+    Write-PanelCell 1 $rowY ($hot.Length+2) "[$hot]" Cyan
+    $key = if ($hot -eq 'Esc') { 'Escape' } else { $hot }
+    for ($col=1; $col -lt $sidebar-3; $col++) { $hits["$col,$rowY"] = $key }
+  }
+}
+
+function Write-FooterButton($x, $rowY, $hot, $caption) {
+  # All footer captions use full-width Chinese characters.
+  $size = $hot.Length+3+2*$caption.Length
+  Write-PanelCell $x $rowY $size "[$hot] $caption"
+  Write-PanelCell ($x+1) $rowY $hot.Length $hot Cyan
+  $key = if ($hot -eq 'Esc') { 'Escape' } else { $hot }
+  for ($col=$x; $col -lt $x+$size; $col++) { $hits["$col,$rowY"] = $key }
+  return $x+$size
+}
+
 function Show-Panel {
   if ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected) { throw "vpn ui 需要交互终端" }
   $originalColor = [Console]::ForegroundColor
@@ -261,11 +301,11 @@ function Show-Panel {
   try {
     try { $native = Initialize-PanelInput } catch { $message = '键盘模式' }
     $useVT = $native -and [VpnInput]::SupportsVT -and $null -eq $env:NO_COLOR
-    $palette = @{
-      Gray='208;213;218'; White='242;244;246;1'; DarkGray='146;158;168'; DarkBlue='70;81;90'
-      Cyan='170;207;225'; Green='147;200;164'; Yellow='227;194;133'; Red='224;143;143'
+    $styles = @{
+      Gray='0'; White='1'; DarkGray='2'
+      Cyan='36'; Green='32'; Yellow='33'; Red='31'
     }
-    $border = if ($useVT) { 'DarkBlue' } else { 'DarkGray' }
+    $border = 'DarkGray'
     [Console]::CursorVisible = $false
     [Console]::Clear()
     while ($true) {
@@ -274,12 +314,16 @@ function Show-Panel {
       $roomy = $height -ge 19
       $slot = [int][Math]::Floor([Math]::Min(125,$width)/5)
       $slot = [Math]::Max($slot, [int][Math]::Floor(([Math]::Min(125,$width)-11)/4))
+      $sidebar = if ($width -ge 69 -and $height -ge 24) { 26 } else { 0 }
+      $contentWidth = [Math]::Min(125,$width)-$sidebar
       $first = 6
       if ($roomy) {
-        $first += 6
+        $first = if ($sidebar) { 9 } else { 12 }
+        if ($sidebar -and $height -eq 24) { $first-- }
         if ($page -eq '节点') { $first++ }
       }
-      $depth = [Math]::Max(1, $height - $first - 2)
+      $footerRows = if ($sidebar -and $height -lt 26) { 1 } else { 2 }
+      $depth = [Math]::Max(1, $height - $first - $footerRows)
       if ($page -eq '节点') { $depth = [Math]::Min(15,$depth) }
       $rule = '─' * [Math]::Max(0,[Math]::Min(125,$width))
       if ($load) {
@@ -297,15 +341,14 @@ function Show-Panel {
       $times = if ($page -eq '节点') { $delays }
       $items = @(Get-PanelRows $names $filterText $times)
       $pos = [Math]::Max(0,[Math]::Min($pos, $items.Count-1))
-      $across = if ($page -eq '节点' -and $width -ge 79 -and $items.Count -gt $depth) { 2 } else { 1 }
+      $across = if ($page -eq '节点' -and $contentWidth -ge 79 -and $items.Count -gt $depth) { 2 } else { 1 }
       $size = $depth*$across
-      $span = if ($across -eq 2) { [int][Math]::Floor(($rule.Length-3)/2) } else { $rule.Length }
-      $last = [Math]::Max(0,([int][Math]::Ceiling($items.Count/$across)-$depth)*$across)
+      $span = if ($across -eq 2) { [int][Math]::Floor(($contentWidth-3)/2) } else { $contentWidth }
+      $last = [Math]::Max(0,$items.Count-$size)
       $start = [Math]::Max(0,[Math]::Min($pos,[Math]::Min($start,$last)))
-      $start -= $start % $across
-      $start = [Math]::Max($start, $pos-($pos % $across)-$size+$across)
+      $start = [Math]::Max($start, $pos-$size+1)
       $end = [Math]::Min($items.Count, $start+$size)
-      $visibleRows = [Math]::Max(1,[int][Math]::Ceiling(($end-$start)/$across))
+      $visibleRows = [Math]::Max(1,[Math]::Min($depth,$end-$start))
       $small = $width -lt 41 -or $height -lt 10
       if ($small) { Write-PanelLine 0 '窗口过小 · 需要 42×10 · q 退出' }
       else {
@@ -326,62 +369,80 @@ function Show-Panel {
         $proxyValue = switch ($state.Proxy) { 'Yes' { '开' } 'No' { '关' } default { '?' } }
         $modeLabel = switch ($state.Mode) { 'rule' { '规则分流' } 'global' { '全局代理' } 'direct' { '全部直连' } default { '?' } }
         Write-PanelLine $y ''
-        $step = [int][Math]::Floor(($rule.Length-14)/3)
-        $configStart = [Math]::Min((2*$step), [Math]::Max([int][Math]::Floor($rule.Length/2), ($rule.Length-42)))
-        if ($width -ge 70) {
+        $hits = @{}
+        if ($sidebar) {
+          Write-PanelLine ($y+1) ''
+          Write-PanelLine ($y+2) ''
+          Write-PanelCell 1 $y 10 '状态' DarkGray
+          Write-PanelCell 11 $y 15 $power $(if ($state.Running) { 'Green' } else { 'Yellow' })
+          Write-PanelCell 1 ($y+1) 10 '系统代理' DarkGray
+          Write-PanelCell 11 ($y+1) 15 $proxyValue
+          Write-PanelCell 1 ($y+2) 10 'TUN' DarkGray
+          Write-PanelCell 11 ($y+2) 15 $state.Tun
+          Write-PanelCell $sidebar $y 7 '模式' DarkGray
+          Write-PanelCell ($sidebar+7) $y ($contentWidth-7) $modeLabel White
+          Write-PanelCell $sidebar ($y+1) 7 '节点' DarkGray
+          Write-PanelCell ($sidebar+7) ($y+1) ($contentWidth-7) $state.Now White
+          Write-PanelCell $sidebar ($y+2) 7 '配置' DarkGray
+          Write-PanelCell ($sidebar+7) ($y+2) ($contentWidth-7) (Split-Path $Conf -Leaf)
+          $y += 3
+          if ($height -gt 24) { Write-PanelLine $y $rule $border; $y++ }
+        } else {
+          $nodeStart = [Math]::Max(14, [int][Math]::Floor($rule.Length/4))
+          $configStart = $nodeStart + [int][Math]::Floor(($rule.Length-$nodeStart)/2)
           Write-PanelCell 0 $y 4 '状态' DarkGray
           Write-PanelCell 5 $y 8 $power $(if ($state.Running) { 'Green' } else { 'Yellow' })
-          Write-PanelCell $step $y 8 '系统代理' DarkGray
-          Write-PanelCell ($step+9) $y 2 $proxyValue
-          Write-PanelCell (2*$step) $y 3 'TUN' DarkGray
-          Write-PanelCell (2*$step+4) $y 2 $state.Tun
-          Write-PanelCell (3*$step) $y 4 '模式' DarkGray
-          Write-PanelCell (3*$step+5) $y 8 $modeLabel White
-        } else { Write-PanelLine $y "$power  代理 $proxyValue  TUN $($state.Tun)  模式 $modeLabel" }
-        $y++
-        Write-PanelLine $y '节点' DarkGray
-        Write-PanelCell 5 $y ($configStart-6) $state.Now White
-        Write-PanelCell ($configStart) $y 4 '配置' DarkGray
-        Write-PanelCell ($configStart+5) $y ($rule.Length-$configStart-5) (Split-Path $Conf -Leaf)
-        $hits = @{}
-        $y++
-        if ($roomy) { Write-PanelLine $y $rule $border; $y++ }
-        $httpLabel = if ($slot -ge 15) { 'h:h HTTP:7890' } else { 'h:h HTTP' }
-        $socksLabel = if ($slot -ge 15) { 's:s SOCKS:7891' } else { 's:s SOCKS' }
-        Write-PanelButtons $y @($httpLabel,$socksLabel,'e:e 环境变量','p:p 配置路径','r:r 刷新')
-        $toggle = if ($state.Running) { 'o:o 关闭' } else { 'o:o 开启' }
-        $y++
-        Write-PanelButtons $y @($toggle,'m:m 模式','f:f 配置','l:l 日志','q:q 退出')
-        $y++
-        $tools = @()
-        if ($page -ne '日志') { $tools += 'Enter:Enter 切换' }
-        if ($page -eq '节点') { $tools += 't:t 测速' }
-        Write-PanelButtons $y ($tools + @('/:/ 搜索','c:c 复制','Escape:Esc 返回'))
+          Write-PanelCell $nodeStart $y 8 '系统代理' DarkGray
+          Write-PanelCell ($nodeStart+9) $y 2 $proxyValue
+          Write-PanelCell $configStart $y 3 'TUN' DarkGray
+          Write-PanelCell ($configStart+4) $y 2 $state.Tun
+          $y++
+          Write-PanelLine $y '模式' DarkGray
+          Write-PanelCell 5 $y 8 $modeLabel White
+          Write-PanelCell $nodeStart $y 4 '节点' DarkGray
+          Write-PanelCell ($nodeStart+5) $y ($configStart-$nodeStart-6) $state.Now White
+          Write-PanelCell ($configStart) $y 4 '配置' DarkGray
+          Write-PanelCell ($configStart+5) $y ($rule.Length-$configStart-5) (Split-Path $Conf -Leaf)
+          $y++
+          if ($roomy) { Write-PanelLine $y $rule $border; $y++ }
+          $httpLabel = if ($slot -ge 15) { 'h:h HTTP:7890' } else { 'h:h HTTP' }
+          $socksLabel = if ($slot -ge 15) { 's:s SOCKS:7891' } else { 's:s SOCKS' }
+          Write-PanelButtons $y @($httpLabel,$socksLabel,'e:e 环境变量','p:p 配置路径','r:r 刷新')
+          $toggle = if ($state.Running) { 'o:o 关闭' } else { 'o:o 开启' }
+          $y++
+          Write-PanelButtons $y @($toggle,'m:m 模式','f:f 配置','l:l 日志','q:q 退出')
+          $y++
+          $tools = @()
+          if ($page -ne '日志') { $tools += 'Enter:Enter 切换' }
+          if ($page -eq '节点') { $tools += 't:t 测速' }
+          Write-PanelButtons $y ($tools + @('/:/ 搜索','c:c 复制','Escape:Esc 返回'))
+          $y++
+          if ($roomy) { Write-PanelLine $y $rule $border; $y++ }
+        }
         $search = if ($editing) { "搜索 $filterText|" } else { $filterText }
-        $y++
-        if ($roomy) { Write-PanelLine $y $rule $border; $y++ }
         $range = if ($end) { "$($start+1)–$end/$($items.Count)" } else { '0/0' }
         $context = if ($search) { $search } else { $state.Group }
-        Write-PanelLine $y "$page  $range   $context" DarkGray
-        Write-PanelCell 0 $y 4 $page White
-        if ($page -eq '节点' -and $width -ge 65 -and !$search) {
+        Write-PanelLine $y ''
+        Write-PanelCell $sidebar $y $contentWidth "$page  $range   $context" DarkGray
+        Write-PanelCell $sidebar $y 4 $page White
+        if ($page -eq '节点' -and $contentWidth -ge 65 -and !$search) {
           Write-PanelCell ($rule.Length-23) $y 13 '● 当前连接   ' Green
           Write-PanelCell ($rule.Length-10) $y 10 '› 光标位置' Cyan
         }
         if ($roomy -and $page -eq '节点') {
           Write-PanelLine ($y+1) ''
-          Write-PanelNode 0 ($y+1) $null
+          Write-PanelNode $sidebar ($y+1) $null
           if ($across -eq 2) {
-            Write-PanelCell $span ($y+1) 3 ' │ ' $border
-            Write-PanelNode ($span+3) ($y+1) $null
+            Write-PanelCell ($sidebar+$span) ($y+1) 3 ' · ' $border
+            Write-PanelNode ($sidebar+$span+3) ($y+1) $null
           }
         }
         for ($j=0; $j -lt $visibleRows*$across; $j++) {
           $rowY = $first + [int][Math]::Floor($j/$across)
-          $left = ($j % $across)*($span+3)
-          if (!$left) { Write-PanelLine $rowY '' }
-          else { Write-PanelCell $span $rowY 3 ' │ ' $border }
-          $k = $start + $j
+          $left = $sidebar+($j % $across)*($span+3)
+          if ($left -eq $sidebar) { Write-PanelLine $rowY '' }
+          else { Write-PanelCell ($sidebar+$span) $rowY 3 ' · ' $border }
+          $k = $start + ($rowY-$first) + ($j % $across)*$depth
           $line = ''; $tone = 'Gray'
           if ($k -lt $items.Count) {
             $row = $items[$k]
@@ -402,28 +463,39 @@ function Show-Panel {
           Write-PanelCell $left $rowY $span $line $tone ($k -eq $pos)
         }
         $footer = $first+$visibleRows
-        $arrows = if ($across -eq 2) { '↑↓←→' } else { '↑↓' }
-        $hint = if ($editing) { 'Enter 完成搜索   Esc 清除' }
-                elseif ($width -lt 48) { "$arrows 移动  Enter 确认  q 退出" }
-                else { "$arrows 移动  Enter 确认  PgUp/PgDn 翻页  q 退出" }
-        $inline = $width -ge 70 -and !$pending -and !$message -and !$offer
-        if ($pending) { Write-PanelLine $footer ' 测速中… 仍可浏览，q 退出' Yellow }
-        elseif ($message) { Write-PanelLine $footer " $message" $(if ($message -like '✓*') { 'Green' } else { 'Yellow' }) }
-        else {
-          $caption = if ($offer) { "[u] 更新到 $offer" } else { '[u] 检查更新' }
-          $buttonY = $footer
-          if ($inline) {
-            Write-PanelLine $footer $rule $border
-            $buttonY++
-          }
-          Write-PanelLine $buttonY $caption
-          Write-PanelCell 0 $buttonY 3 '[u]' Cyan
-          for ($i=0; $i -lt $caption.Length+4; $i++) { $hits["$i,$buttonY"] = 'u' }
+        if ($sidebar) {
+          $bottom = [Math]::Max($footer, [Math]::Min($y+17, $height-$footerRows))
+          for ($i=$footer; $i -lt $bottom; $i++) { Write-PanelLine $i '' }
+          $footer = $bottom
+          Write-PanelSidebar $y $footer
         }
-        if ($inline) { Write-PanelCell ([int][Math]::Floor($rule.Length/5)) ($footer+1) ($width-$slot) $hint DarkGray }
-        else { Write-PanelLine ($footer+1) $hint DarkGray }
-        for ($i=$footer+2; $i -lt $previousBottom -and $i -lt $height; $i++) { Write-PanelLine $i '' }
-        $previousBottom = $footer+2
+        $arrows = if ($across -eq 2) { '↑↓←→' } else { '↑↓' }
+        if ($pending) { Write-PanelLine $footer ' 测速中… 仍可浏览' Yellow }
+        elseif ($offer) { Write-PanelLine $footer " 更新到 $offer · 仅更新工具，按 u 确认，其他键取消" Yellow }
+        elseif ($message) { Write-PanelLine $footer " $message" $(if ($message -like '✓*') { 'Green' } else { 'Yellow' }) }
+        elseif ($footerRows -eq 2) { Write-PanelLine $footer $rule $border }
+        $buttonY = $footer+$footerRows-1
+        $used = 0
+        if ($footerRows -eq 1 -and ($pending -or $offer -or $message)) {
+          $used = $width
+        } else {
+          Write-PanelLine $buttonY ''
+          if (!$sidebar -and !$pending) {
+            $caption = if ($offer) { '确认更新' } else { '检查更新' }
+            $used = Write-FooterButton 0 $buttonY 'u' $caption
+          }
+        }
+        $hint = if ($editing) { 'Enter 完成搜索' } else { "$arrows 移动    Enter 确认    PgUp/PgDn 翻页" }
+        foreach ($text in @($hint, $hint.Replace('    ',' '), "$arrows 移动  Enter 确认")) {
+          $cells = $text.Length + [regex]::Matches($text, '[一-龥]').Count
+          $hintX = $rule.Length-$cells
+          if ($hintX -ge $used+2) {
+            Write-PanelCell $hintX $buttonY $cells $text DarkGray
+            break
+          }
+        }
+        for ($i=$footer+$footerRows; $i -lt $previousBottom -and $i -lt $height; $i++) { Write-PanelLine $i '' }
+        $previousBottom = $footer+$footerRows
       }
       try {
         do {
@@ -452,10 +524,11 @@ function Show-Panel {
           $x = [int]$parts[1]; $y = [int]$parts[2]
           $editing = $false
           $key = ''
-          if ($y -ge $first -and $y -lt $footer) {
+          if ($x -ge $sidebar -and $y -ge $first -and $y -lt $footer) {
+            $x -= $sidebar
             $column = [int][Math]::Floor($x/($span+3))
-            $target = $start+($y-$first)*$across+$column
-            if ($column -ge $across -or ($x % ($span+3)) -ge $span -or $target -ge $end) { continue }
+            $target = $start+($y-$first)+$column*$depth
+            if ($y-$first -ge $visibleRows -or $column -ge $across -or ($x % ($span+3)) -ge $span -or $target -ge $end) { continue }
             $pos = $target
             if ($parts[3] -eq '2') { $key = 'Enter' }
           } else { $key = $hits["$x,$y"] }
@@ -485,14 +558,14 @@ function Show-Panel {
               else { $message = "✓ VPN Kit 已是最新 $KitVersion" }
             }
           }
-          'DownArrow' { $pos += $across }
-          'UpArrow' { $pos -= $across }
-          'LeftArrow' { $pos -= $pos % $across }
-          'RightArrow' { if ($across -eq 2) { $pos += 1-($pos % 2) } }
-          'WheelDown' { $pos += 3*$across; $start += 3*$across }
-          'WheelUp' { $pos -= 3*$across; $start -= 3*$across }
-          'PageUp' { $pos -= $size }
-          'PageDown' { $pos += $size }
+          'DownArrow' { $pos++ }
+          'UpArrow' { $pos-- }
+          'LeftArrow' { if ($pos -ge $start+$depth) { $pos -= $depth } }
+          'RightArrow' { if ($pos+$depth -lt $end) { $pos += $depth } }
+          'WheelDown' { $pos += 3; $start += 3 }
+          'WheelUp' { $pos -= 3; $start -= 3 }
+          'PageUp' { $pos -= $size; $start -= $size }
+          'PageDown' { $pos += $size; $start += $size }
           '/' { $editing = $true }
           { $_ -in @('m','f','l','Escape') } {
             if ($key -ne 'Escape' -or -not $filterText) {
