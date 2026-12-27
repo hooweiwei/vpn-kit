@@ -70,6 +70,7 @@ class PanelTest(unittest.TestCase):
             self.assertEqual(panel.hits[30, 11+i], i)
             self.assertEqual(panel.hits[80, 11+i], i+15)
             self.assertIn(' · ', lines[10+i])
+        self.assertNotIn('·', lines[9])
         with patch.object(ui, 'run', return_value='v99.0.0'), patch.object(panel, 'draw'):
             panel.action((0, 3, 23))
             self.assertEqual(panel.offer, 'v99.0.0')

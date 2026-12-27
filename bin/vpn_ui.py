@@ -360,7 +360,7 @@ class Panel:
                      (segment('● 当前连接   ', 'live') + segment('› 光标位置', 'key') if legend else ''))
         divider = segment(' · ', 'rule')
         if header:
-            lines.append(divider.join([panel_node(width, self.delays is not None)]*self.across))
+            lines.append((' '*3).join([panel_node(width, self.delays is not None)]*self.across))
         for j in range(self.start, min(end, self.start+depth)):
             if nodes:
                 parts = []

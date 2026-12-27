@@ -433,7 +433,7 @@ function Show-Panel {
           Write-PanelLine ($y+1) ''
           Write-PanelNode $sidebar ($y+1) $null
           if ($across -eq 2) {
-            Write-PanelCell ($sidebar+$span) ($y+1) 3 ' · ' $border
+            Write-PanelCell ($sidebar+$span) ($y+1) 3 '   ' $border
             Write-PanelNode ($sidebar+$span+3) ($y+1) $null
           }
         }

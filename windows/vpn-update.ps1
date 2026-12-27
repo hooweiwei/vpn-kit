@@ -1,5 +1,5 @@
 ﻿# Only user-owned tools are eligible. Never replace scheduled tasks or ProgramData.
-$KitVersion = 'v1.1.0'
+$KitVersion = 'v1.1.1'
 $KitFiles = @('vpn-assets.ps1','vpn-update.ps1','vpn-ui.ps1','vpn.ps1','vpn.cmd')
 $KitState = Join-Path $env:USERPROFILE '.local\state\vpn-kit'
 
