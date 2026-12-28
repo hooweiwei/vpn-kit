@@ -296,8 +296,14 @@ class Panel:
         if roomy:
             edge = segment('│', 'rule')
             lines.append(segment('┌' + rule[2:] + '┐', 'rule'))
-            for text, role in [('VPN KIT', 'title'), (VERSION, 'muted')]:
-                lines.append(edge + segment(text.center(w-2), role) + edge)
+            mark = '-=> '
+            title = 'VPN KIT'
+            logo_width = len(mark) + len(title)
+            left = (w-2-logo_width)//2
+            right = w-2-logo_width-left
+            lines.append(edge + ' '*left + segment(mark, 'key') +
+                         segment(title, 'title') + ' '*right + edge)
+            lines.append(edge + segment(VERSION.center(w-2), 'muted') + edge)
             lines.append(segment('└' + rule[2:] + '┘', 'rule'))
 
         def pair(label, value, size, tone='text'):

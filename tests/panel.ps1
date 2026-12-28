@@ -82,7 +82,8 @@ Assert-Equal $copied '香港 18'
 Assert-Equal ([PanelInput]::Step) 12
 $uniqueRules = @([PanelConsole]::RuleRows | Sort-Object -Unique)
 Assert-Equal $uniqueRules.Count 2
-foreach ($range in @('VPN KIT','v1.0.0','操作','[u] 检查更新','[Esc] 返回','[q] 退出','[o] 关闭代理','[h] HTTP :7890','模式','规则分流','线路','倍率','1–30/47','4–33/47','18–47/47')) {
+if (([PanelConsole]::Output -join '') -notlike '*-=> VPN KIT*') { throw 'Missing VPN KIT wordmark' }
+foreach ($range in @('v1.0.0','操作','[u] 检查更新','[Esc] 返回','[q] 退出','[o] 关闭代理','[h] HTTP :7890','模式','规则分流','线路','倍率','1–30/47','4–33/47','18–47/47')) {
   if (-not ([PanelConsole]::Output -like ("*" + [WildcardPattern]::Escape($range) + "*"))) { throw "Missing range $range" }
 }
 Remove-Item -LiteralPath $LogFile -Force -ErrorAction SilentlyContinue

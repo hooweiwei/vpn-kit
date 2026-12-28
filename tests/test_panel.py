@@ -52,7 +52,7 @@ class PanelTest(unittest.TestCase):
 
         lines = render()
         self.assertEqual(len(lines), 27)
-        self.assertEqual(lines[1], '│' + 'VPN KIT'.center(117) + '│')
+        self.assertEqual(lines[1], '│' + '-=> VPN KIT'.center(117) + '│')
         self.assertEqual(lines[2], '│' + ui.VERSION.center(117) + '│')
         for row, left, right in zip(lines[4:7], ('状态','系统代理','TUN'), ('模式','节点','配置')):
             self.assertTrue(row.startswith(' '+left))
@@ -79,6 +79,7 @@ class PanelTest(unittest.TestCase):
             with patch.object(os, 'get_terminal_size', return_value=(120, 27)):
                 panel.draw()
         frame = tty_out.getvalue()
+        self.assertIn('\033[36m-=> \033[0m\033[1mVPN KIT\033[0m', frame)
         self.assertEqual(frame.count('\033[1m'), 3)
         with patch.object(ui, 'run', return_value='v99.0.0'), patch.object(panel, 'draw'):
             panel.action((0, 3, 23))

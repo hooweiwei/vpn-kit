@@ -371,12 +371,16 @@ function Show-Panel {
           $edge = $rule.Substring(2)
           Write-PanelLine 0 "┌$edge┐" $border
           Write-PanelLine 3 "└$edge┘" $border
-          foreach ($name in @('VPN KIT', $KitVersion)) {
-            $y++
+          foreach ($y in @(1, 2)) {
             Write-PanelLine $y ('│' + ' '*$edge.Length + '│') $border
-            $center = [int][Math]::Floor(($rule.Length-$name.Length)/2)
-            Write-PanelCell $center $y $name.Length $name $(if ($y -eq 1) { 'White' } else { 'DarkGray' })
           }
+          $mark = '-=> '
+          $title = 'VPN KIT'
+          $logoStart = [int][Math]::Floor(($rule.Length-$mark.Length-$title.Length)/2)
+          Write-PanelCell $logoStart 1 $mark.Length $mark Cyan
+          Write-PanelCell ($logoStart+$mark.Length) 1 $title.Length $title White
+          $versionStart = [int][Math]::Floor(($rule.Length-$KitVersion.Length)/2)
+          Write-PanelCell $versionStart 2 $KitVersion.Length $KitVersion DarkGray
           $y = 4
         }
         $power = if ($state.Running) { '● 运行中' } else { '○ 未运行' }
